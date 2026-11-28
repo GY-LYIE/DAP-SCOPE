@@ -1,5 +1,7 @@
 # DAP Scope
 
+Updated 2026-11-28
+
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-00776C?style=flat-square)](LICENSE)
@@ -22,7 +24,7 @@ The UI is built with Tkinter. All channels share one time axis and one value axi
 - Sample up to **10 memory variables** at **1–2000 Hz** (default 1000 Hz).
 - Data types: `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `f32`.
 - SWD clock configurable from **0.05 MHz to 10 MHz** (default 10 MHz, decimal MHz supported).
-- Add channels by RAM address, or import variables from a matching ELF/AXF file with DWARF debug info.
+- Add variables from a matching ELF/AXF file and reuse that file on subsequent launches.
 - Automatic deduplication of identical reads, block reads for contiguous 32-bit words, and batched transfers for the rest.
 - Shared timeline with per-division time base, wheel zoom/pan, follow-latest, and fit-all.
 - Bidirectional navigation between the waveform and the sample table.
@@ -64,11 +66,11 @@ On startup the application shows an empty timeline (time axis, value axis, and g
 
 1. **Connect the probe.** Connect SWDIO, SWCLK, and GND to a powered target. If the probe was plugged in after startup, click **Scan**.
 2. **Select a probe** from the scan results.
-3. **Add channels.** Click **Add Address** to enter a RAM address and type, or add variables from an ELF/AXF file matching the target firmware. Up to 10 channels are supported.
+3. **Add channels.** Click **Add Variables** to select variables from an ELF/AXF file matching the target firmware. Up to 10 channels are supported.
 4. **Configure sampling.** Set the sample rate (1–2000 Hz) and SWD clock (0.05–10 MHz), then click **Start**. The defaults are 1000 Hz and 10 MHz. The actual rate depends on the probe, USB, host scheduling, SWD read time, and channel count; check the statistics above the sample table.
-5. **Inspect and export.** Click the waveform to select the nearest sample, or click a table row to move the cursor. After stopping, you can keep browsing and export to CSV. Starting a new capture replaces the previous record.
+5. **Inspect and export.** Hover over the solid, color-coded waveforms to see the nearest sample time and channel values. Click to pin the cursor, or select a row to move it. While pinned, hovering displays the signed time difference between the hovered sample and the pinned sample. Use the wheel or the vertical scrollbar to browse retained samples. After stopping, you can keep browsing and export to CSV. Starting a new capture replaces the previous record.
 
-Channel edits are saved to `.dap-scope.json` in the project root and restored on the next launch. Re-check addresses with the ELF/AXF that matches the current firmware after relinking.
+Channel settings and the selected firmware file are saved in `.dap-scope.json`. **Add Variables** reopens the saved file, and **Change Firmware** opens the file chooser.
 
 ## Timeline Controls
 
@@ -81,9 +83,10 @@ The time base dropdown (`Time / Div`) sets the duration between major ticks. Wit
 | `Shift` + wheel | Zoom the value axis around the value under the pointer. |
 | Right slider | Pan the value window. |
 | Follow latest | Keep the time window on the newest samples. |
-| Fit all | Choose a time base that contains all retained samples and restore automatic value scaling. |
+| Fit Time Axis | Show the full time range of retained samples. |
+| Fit Value Axis | Restore automatic value scaling for the current time window. |
 
-All channels are overlaid on one plot. The legend distinguishes variables by color and line style. The value axis auto-fits valid raw values in the visible time range; after manual zoom or pan, the selected value range is kept. When channel ranges differ greatly, small curves may appear compressed. Select a sample to read every channel's value in the sample table.
+All channels are overlaid on one plot. Waveforms and legend swatches use solid lines in distinct colors. The value axis auto-fits valid raw values in the visible time range; after manual zoom or pan, the selected value range is kept. When channel ranges differ greatly, small curves may appear compressed. Select a sample to read every channel's value in the sample table.
 
 ### Adding Variables from ELF/AXF
 
@@ -162,5 +165,6 @@ Released under the [MIT License](LICENSE). Copyright (c) 2026 y-light.
 - [项目文档](docs/项目文档.md) — architecture, UI behavior, verification records.
 - [多通道高速采样（1 kHz）方案与实测](docs/多通道高速采样.md) — benchmark data and optimization history.
 - [WCH-Link 多通道高速采样实测](docs/实测/多通道高速采样实测.md) — latest hardware measurements.
+- [同类项目对比](docs/同类项目对比.md) — similar open-source tools and positioning.
 - [SEGGER Ozone User Manual](https://www.segger.com/downloads/jlink/UM08025_Ozone.pdf)
 - [pyOCD debug probes](https://pyocd.io/docs/debug_probes.html) · [pyOCD session options](https://pyocd.io/docs/options.html)

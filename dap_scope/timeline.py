@@ -14,27 +14,25 @@ BORDER = "#DCE5ED"
 # 以微秒记录每格时间，按 1／2／5 三档递进到长时间记录所需的范围。
 TIMEBASE_US = tuple(step * 10 ** power for power in range(11) for step in (1, 2, 5))
 DEFAULT_TIMEBASE_US = 100_000  # 每格默认 100 ms，实时观测从较短窗口开始。
-# 第九、十路补齐颜色和线型，使通道列表、曲线和游标使用同一索引。
+# 通道列表、实线、图例和游标读数共用同一通道颜色。
 COLORS = ("#007D72", "#245DCE", "#9A5017", "#7B44AE",
           "#AA3A58", "#21698D", "#647315", "#666C9B", "#276442", "#A23286")
-# 波形和图例共用线型，曲线重叠时虚线间隔仍可露出下方的通道。
-LINE_DASHES = (None, (8, 4), (3, 3), (10, 3, 3, 3),
-               (5, 3), (11, 4), (2, 4), (7, 3, 2, 3, 2, 3), (12, 3, 2, 3), (4, 3, 4, 6))
 
 
-def display_value(value) -> str:
+def display_value(value, precision=6) -> str:
     if value is None:
         return "—"
-    return f"{value:.6g}" if isinstance(value, float) else str(value)
+    return f"{value:.{precision}g}" if isinstance(value, float) else str(value)
 
 
-def short_time(us: float) -> str:
+def short_time(us: int, *, signed=False) -> str:
+    # 游标时间保留微秒精度，时间差在正值前加正号。
+    sign = "+" if signed and us > 0 else ""
     if abs(us) >= 1_000_000:
-        return f"{us / 1_000_000:.4g} s"
+        return f"{sign}{us / 1_000_000:.6f} s"
     if abs(us) >= 1_000:
-        return f"{us / 1_000:.5g} ms"
-    return f"{us:.0f} µs"
-
+        return f"{sign}{us / 1_000:.3f} ms"
+    return f"{sign}{us} µs"
 
 def _tick_step(span: float, divisions: int) -> float:
     # 纵轴自动选择 1／2／5 刻度，横轴的间距由时基档位决定。
@@ -115,6 +113,11 @@ class Timeline(tk.Canvas):
         self.y_view: tuple[float, float] | None = None
         self._auto_y = (-1.0, 1.0)
         self._drag = None
+        self._hover = None
+        self._cursor_key = None
+        self._cursor_items = {}
+        self._legend_key = None
+        self._legend_layout = []
         self._drawn = None
         self._waveform = Waveform()
         self._items = {}
@@ -127,6 +130,8 @@ class Timeline(tk.Canvas):
         self._legend_font = tk_font.Font(self, family="Microsoft YaHei UI", size=9, weight="bold")
         self._axis_font = tk_font.Font(self, family="Consolas", size=9)
         self.bind("<Configure>", lambda _event: self.changed())
+        self.bind("<Motion>", self._hover_cursor)
+        self.bind("<Leave>", self._leave_cursor)
         self.bind("<Control-MouseWheel>", self._wheel_x)
         self.bind("<Shift-MouseWheel>", self._wheel_y)
         self.bind("<Button-1>", self._press)
@@ -151,17 +156,21 @@ class Timeline(tk.Canvas):
         self.selected = None
         self.changed()
 
-    def fit(self):
+    def fit_x(self):
         bounds = self.capture.bounds() if self.capture else None
         self.follow = False
         self.start = bounds[0] if bounds else 0
         self.timebase_us = DEFAULT_TIMEBASE_US
         if bounds and bounds[1] > bounds[0]:
-            # 向上取时基档位，保证适应全段时最后一个样本仍在可视窗口内。
+            # 只调整横轴，向上取时基档位以容纳缓冲中首尾样本。
             required = (bounds[1] - bounds[0]) / self._time_divisions
             index = min(bisect.bisect_left(TIMEBASE_US, required), len(TIMEBASE_US) - 1)
             self.timebase_us = TIMEBASE_US[index]
         self.span = self.timebase_us * self._time_divisions
+        self.changed()
+
+    def fit_y(self):
+        # 恢复当前时间窗口的纵轴自动量程，保留横轴位置、时基和跟随状态。
         self.y_view = None
         self.changed()
 
@@ -245,6 +254,28 @@ class Timeline(tk.Canvas):
         self.y_view = -start - (high - low), -start
         self.changed()
 
+    def _hover_cursor(self, event):
+        # 悬停预览与选中样本分开，移动鼠标不会暂停跟随或切换样本表。
+        if self.capture is not None:
+            self._hover = event.x, event.y
+            self.changed()
+
+    def _leave_cursor(self, _event):
+        if self._hover is not None:
+            self._hover = None
+            self.changed()
+
+    def _pick_sample(self, x, y):
+        left, right = self._plot_limits()
+        if not self.capture or not self._plot_y or not left <= x <= right:
+            return None
+        top, bottom = self._plot_y
+        if not top <= y <= bottom:
+            return None
+        start, end = self._plot_time
+        instant = start + (x - left) * (end - start) / (right - left)
+        return self.capture.nearest(instant, start, end)
+
     def _press(self, event):
         left, right = self._plot_limits()
         if self._plot_y and left <= event.x <= right and self._plot_y[0] <= event.y <= self._plot_y[1]:
@@ -259,19 +290,20 @@ class Timeline(tk.Canvas):
 
     def _release(self, event):
         drag, self._drag = self._drag, None
-        if not drag or abs(event.x - drag[0]) > 4 or not self.capture or not self._plot_y:
-            return
-        left, right = self._plot_limits()
-        start, end = self._plot_time
-        instant = start + (event.x - left) * (end - start) / (right - left)
-        sample = self.capture.nearest(instant, start, end)
-        if sample is not None:
-            self.select(sample)
+        self._hover = None
+        if drag and abs(event.x - drag[0]) <= 4:
+            sample = self._pick_sample(event.x, event.y)
+            if sample is not None:
+                self.select(sample)
+                return
+        self.changed()
 
-    def _paint(self, key, kind, layer, *coords, **style):
-        # 复用 Canvas 对象，只有坐标或样式真的变化时才发给 Tcl。
-        self._seen_items.add(key)
-        saved = self._items.get(key)
+    def _paint(self, key, kind, layer, *coords, cache=None, **style):
+        # 波形和游标分别复用 Canvas 对象，游标移动时只更新自己的图层。
+        if cache is None:
+            cache = self._items
+            self._seen_items.add(key)
+        saved = cache.get(key)
         if saved is None:
             create = getattr(self, f"create_{kind}")
             item = create(*coords, tags=(layer,), **style)
@@ -282,7 +314,7 @@ class Timeline(tk.Canvas):
                 self.coords(item, *coords)
             if style != last_style:
                 self.itemconfigure(item, **style)
-        self._items[key] = item, coords, style
+        cache[key] = item, coords, style
         return item
 
     def _finish_frame(self):
@@ -290,30 +322,40 @@ class Timeline(tk.Canvas):
             item, _, _ = self._items.pop(key)
             self.delete(item)
         if self._stack_changed:
-            for layer in ("background", "scales", "legend", "waves", "message_bg", "overlay"):
+            for layer in ("background", "scales", "legend", "waves", "message_bg", "overlay", "cursor_readout"):
                 self.tag_raise(layer)
             self._stack_changed = False
 
     def _draw_legend(self, channels, left, right, y):
-        # 图例随窗口宽度换行，采样较多通道时仍能按颜色和线型区分。
-        x = left
-        row_height = self._legend_font.metrics("linespace") + 2
-        max_label_width = min(190, right - left - 37)
-        for index, channel in enumerate(channels):
-            name = channel.name
-            if self._legend_font.measure(name) > max_label_width:
-                name = name[:40].rstrip() + "…"
-                while len(name) > 1 and self._legend_font.measure(name) > max_label_width:
-                    name = name[:-2] + "…"
-            item_width = 37 + self._legend_font.measure(name)
-            if x + item_width > right and x > left:
-                x, y = left, y + row_height
-            self._paint(("legend_line", index), "line", "legend", x, y, x + 20, y,
-                        fill=COLORS[index], width=2, dash=LINE_DASHES[index])
-            self._paint(("legend_text", index), "text", "legend", x + 25, y,
+        # 有效宽度或通道变化时才重算截断与换行，采样期间复用文字宽度。
+        available = right - left
+        key = channels, available
+        if key != self._legend_key:
+            self._legend_key = key
+            self._legend_layout = []
+            x, dy = 0, 0
+            row_height = self._legend_font.metrics("linespace") + 2
+            max_label_width = min(190, available - 37)
+            for channel in channels:
+                name = channel.name
+                name_width = self._legend_font.measure(name)
+                if name_width > max_label_width:
+                    name = name[:40] + "…"
+                    name_width = self._legend_font.measure(name)
+                    while len(name) > 1 and name_width > max_label_width:
+                        name = name[:-2] + "…"
+                        name_width = self._legend_font.measure(name)
+                item_width = 37 + name_width
+                if x + item_width > available and x:
+                    x, dy = 0, dy + row_height
+                self._legend_layout.append((x, dy, name))
+                x += item_width
+        for index, (x, dy, name) in enumerate(self._legend_layout):
+            self._paint(("legend_line", index), "line", "legend", left + x, y + dy, left + x + 20, y + dy,
+                        fill=COLORS[index], width=2)
+            self._paint(("legend_text", index), "text", "legend", left + x + 25, y + dy,
                         text=name, anchor="w", fill=INK, font=self._legend_font)
-            x += item_width
-        return y
+        return y + (self._legend_layout[-1][1] if self._legend_layout else 0)
 
     def draw(self):
         width, height = self.winfo_width(), self.winfo_height()
@@ -340,12 +382,13 @@ class Timeline(tk.Canvas):
             # 采样继续写入但视窗停在历史时，只更新滑块，无需重绘未改变的曲线。
             self._time_scroll.set((self.start - first) / (rightmost - first),
                                   (end - first) / (rightmost - first))
-        selected = self.selected
         visible_end = min(bounds[1], end) if bounds else None
         channels = capture.channels if capture else self.channels
         state = (width, height, visible_end, id(capture), channels, self.start, self.span,
-                 self.timebase_us, self.y_view, selected)
+                 self.timebase_us, self.y_view)
         if state == self._drawn:
+            # 只有鼠标在移动时单独更新读数，免去重画坐标和波形。
+            self._draw_cursor()
             return
         self._drawn = state
         self._seen_items.clear()
@@ -353,6 +396,7 @@ class Timeline(tk.Canvas):
         # 空图也绘制坐标、刻度和网格，控件布局从启动时就与采样状态一致。
         if height < 90 or width < 200:
             self._finish_frame()
+            self._draw_cursor()
             return
 
         curves, low, high = [], math.inf, -math.inf
@@ -382,11 +426,13 @@ class Timeline(tk.Canvas):
         left, right = max(46, label_width + 12), width - 9
         if right - left <= 37:
             self._finish_frame()
+            self._draw_cursor()
             return
         last_legend_y = self._draw_legend(channels, left, right, legend_y)
         top = last_legend_y + (legend_line + axis_line) // 2 + 2
         if bottom <= top:
             self._finish_frame()
+            self._draw_cursor()
             return
         self._plot_time = self.start, end
         self._plot_y = top, bottom
@@ -453,7 +499,7 @@ class Timeline(tk.Canvas):
                         coords.extend((x, y))
                 if len(coords) > 2:
                     self._paint(("wave", index, slot), "line", "waves", *coords,
-                                fill=color, width=2, dash=LINE_DASHES[index])
+                                fill=color, width=2)
                 else:
                     x, dot_y = coords
                     self._paint(("dot", index, slot), "oval", "waves",
@@ -467,13 +513,89 @@ class Timeline(tk.Canvas):
             x0, y0, x1, y1 = self.bbox(item)
             self._paint("message_bg", "rectangle", "message_bg",
                         x0 - 5, y0 - 2, x1 + 5, y1 + 2, fill="#F6FAFC", outline="")
-        if selected and self.start <= selected.time_us <= end:
-            x = x_at(selected.time_us)
-            self._paint("cursor", "line", "overlay", x, top, x, bottom, fill=INK, dash=(4, 3), width=2)
-            # 同一游标列标出各通道的原始采样值，便于和样本表逐项核对。
-            for index, value in enumerate(selected.values):
-                if value is not None and y_min <= value <= y_max:
-                    y = y_at(value)
-                    self._paint(("cursor_dot", index), "oval", "overlay",
-                                x - 3, y - 3, x + 3, y + 3, fill=COLORS[index], outline="white")
         self._finish_frame()
+        self._draw_cursor()
+
+    def _draw_cursor(self):
+        pinned = self.selected
+        hovered = self._pick_sample(*self._hover) if self._hover and not self._drag else None
+        start, end = self._plot_time
+        shown = pinned if pinned and start <= pinned.time_us <= end else None
+        row = hovered or shown
+        limits = self.y_view or self._auto_y
+        key = (row, pinned, hovered, self._plot_x, self._plot_y, self._plot_time, limits) if row and self._plot_y else None
+        if key == self._cursor_key:
+            return
+        self._cursor_key = key
+        used = set()
+
+        def paint(item, kind, *coords, **style):
+            used.add(item)
+            self._paint(item, kind, "cursor_readout", *coords, cache=self._cursor_items, **style)
+
+        if key is not None:
+            self._draw_cursor_items(paint, row, pinned, shown, hovered, limits)
+        for item in self._cursor_items.keys() - used:
+            ident, _, _ = self._cursor_items.pop(item)
+            self.delete(ident)
+
+    def _draw_cursor_items(self, paint, row, pinned, shown, hovered, limits):
+        left, right = self._plot_x
+        top, bottom = self._plot_y
+        start, end = self._plot_time
+        low, high = limits
+        pixels_per_us = (right - left) / (end - start)
+        x = left + (row.time_us - start) * pixels_per_us
+        if shown:
+            # 固定游标用深色双像素线，悬停时保留位置供时间差对照。
+            fixed_x = left + (shown.time_us - start) * pixels_per_us
+            paint("pinned", "line", fixed_x, top, fixed_x, bottom, fill=INK, width=2)
+        if hovered and hovered is not shown:
+            paint("hover", "line", x, top, x, bottom, fill=MUTED)
+        stamp = short_time(row.time_us)
+        if pinned is not None and hovered is not None:
+            diff = hovered.time_us - pinned.time_us
+            stamp = f"{stamp}  ·  Δt {short_time(diff, signed=True)}"
+        values = [display_value(value, precision=9) for value in row.values]
+        font = self._axis_font
+        height = font.metrics("linespace") + 2
+        # 时间差标签单独取宽，避免悬停数值框被较长的时间标签撑宽。
+        pad = 8
+        stamp_width = font.measure(stamp) + pad
+        value_width = max(map(font.measure, values), default=0) + pad
+        gap = 11
+        on_right = x + gap + value_width <= right
+        x0 = x + gap if on_right else max(left, x - gap - value_width)
+        x1 = x0 + value_width
+        stamp_x = min(max(left, x0), max(left, right - stamp_width))
+        self._cursor_badge(paint, "time", stamp_x, stamp_x + stamp_width,
+                           top + height / 2 + 3, height, stamp, MUTED)
+
+        marks = []
+        for index, value in enumerate(row.values):
+            y = None if value is None or not math.isfinite(value) or not low <= value <= high else (
+                bottom - (value - low) * (bottom - top) / (high - low))
+            # 手动缩放后仍显示超出纵轴范围的数值，实际落点只在图内绘制。
+            wanted = y
+            if wanted is None:
+                wanted = top if value is not None and value > high else bottom
+            marks.append((wanted, index, y))
+        marks.sort()
+        # 量程相近时标签按纵向顺序让位，避免多路零值或重合波形盖住彼此。
+        pitch = height + 2
+        previous = top + height + 5
+        for slot, (wanted, index, y) in enumerate(marks):
+            remaining = len(marks) - slot - 1
+            last = bottom - height / 2 - remaining * pitch
+            center = min(last, max(wanted, previous + pitch))
+            previous = center
+            color = COLORS[index]
+            if y is not None:
+                paint(("leader", index), "line", x, y, x0 if on_right else x1, center, fill=color)
+                paint(("dot", index), "oval", x - 3, y - 3, x + 3, y + 3, fill=color, outline="white")
+            self._cursor_badge(paint, index, x0, x1, center, height, values[index], color)
+
+    def _cursor_badge(self, paint, key, x0, x1, y, height, text, color):
+        paint(("badge", key), "rectangle", x0, y - height / 2, x1, y + height / 2,
+              fill="white", outline=color)
+        paint(("readout", key), "text", x0 + 4, y, text=text, anchor="w", fill=INK, font=self._axis_font)

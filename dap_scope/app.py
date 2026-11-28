@@ -11,7 +11,7 @@ from .acquisition import FORMATS, MAX_CHANNELS, Capture, Channel
 from .firmware import load_symbols
 from .probe import list_probes
 from .sampling_process import SamplingProcess
-from .settings import CHANNEL_SETTINGS, load_channels, save_channels
+from .settings import CHANNEL_SETTINGS, load_settings, save_settings
 from .timeline import BORDER, COLORS, INK, MUTED, TIMEBASE_US, Timeline, display_value, short_time, timebase_label
 
 
@@ -21,6 +21,7 @@ NAVY = "#10263C"
 TEAL = "#00776C"
 FRAME_PERIOD_NS = round(1_000_000_000 / 60)  # 以 60 fps 的绝对时间表安排帧。
 MAX_SAMPLE_RATE_HZ = 2000  # 允许少通道配置测试最高 2 kHz 的目标频率。
+SAMPLE_ROWS = 6  # 表格始终只创建可见行，纵向滑块映射到完整缓冲。
 CHART_HELP = "Ctrl+滚轮 缩放时间  ·  Shift+滚轮 缩放数值  ·  拖动平移"
 CHART_SHORT_HELP = "Ctrl+滚轮 横轴 · Shift+滚轮 纵轴"
 
@@ -52,23 +53,25 @@ class App:
         self.detail = tk.StringVar()
         self.settings_path = settings_path
         self.settings_error = ""
-        # 通道属于当前项目，启动时恢复名称、地址和数据类型。
+        # 启动时只恢复路径，第一次打开选择器时再读取固件符号。
         try:
-            self.channels = load_channels(self.settings_path)
+            self.channels, self.firmware_path = load_settings(self.settings_path)
         except (OSError, ValueError) as exc:
-            self.channels = []
+            self.channels, self.firmware_path = [], None
             self.settings_error = str(exc)
+        self._firmware_cache = None
         self.probes: list[tuple[str, str]] = []
         self.capture: Capture | None = None
         self.sampling: SamplingProcess | None = None
         self.messages = queue.SimpleQueue()
         self.scanning = False
         self.closing = False
-        self._table_key = None
         self._poll_timer = self._sample_timer = self._frame_timer = None
         self._frame_deadline_ns = 0
         self._frame_timer_api = None
         self._rendered_cursor = None
+        self._shown_channels = None
+        self._edit_buttons = []
         self._layout()
         self.scan()
         self._poll()
@@ -96,9 +99,9 @@ class App:
         style.configure("Treeview.Heading", font=(FONT, 9, "bold"), padding=(5, 5),
                         foreground=INK, background="#EBF2F7")
         style.map("Treeview", background=[("selected", "#DCEFEA")], foreground=[("selected", INK)])
-        # 只缩细时间线滑块，保留通道和样本表滚动条的原有尺寸。
+        # 通道、时间线、样本表与固件选择器共用原时间线的细滚动条样式。
         for direction in ("Horizontal", "Vertical"):
-            name = f"Timeline.{direction}.TScrollbar"
+            name = f"{direction}.TScrollbar"
             style.configure(name, arrowsize=9, gripcount=0, relief="flat", background="#AEC1D1",
                             troughcolor="#EDF3F7", bordercolor=BORDER, lightcolor="#AEC1D1",
                             darkcolor="#AEC1D1", arrowcolor=MUTED)
@@ -165,10 +168,14 @@ class App:
         label(top, "通道", 12, bold=True).pack(side="left")
         self.channel_count = label(top, color=MUTED, size=9)
         self.channel_count.pack(side="right")
-        self.firmware_button = ttk.Button(content, text="从 ELF / AXF 添加", command=self.import_symbols)
-        self.firmware_button.pack(side="bottom", fill="x", pady=(7, 0))
-        self.address_button = ttk.Button(content, text="添加地址", command=self.edit_channel)
-        self.address_button.pack(side="bottom", fill="x")
+        actions = tk.Frame(content, bg="white")
+        actions.pack(side="bottom", fill="x", pady=(7, 0))
+        # 常用的添加操作复用上次固件，更换固件有单独入口。
+        self.firmware_button = ttk.Button(actions, text="添加变量", command=self.import_symbols)
+        self.firmware_button.pack(side="left", fill="x", expand=True)
+        self.change_firmware_button = ttk.Button(actions, text="更换固件…",
+                                                 command=lambda: self.import_symbols(change=True))
+        self.change_firmware_button.pack(side="right", padx=(5, 0))
         # 小窗口也能滚动查看已配置的全部通道，底部添加按钮保持可见。
         list_panel = tk.Frame(content, bg="white")
         list_panel.pack(fill="both", expand=True, pady=(0, 7))
@@ -202,11 +209,9 @@ class App:
         self.timeline = Timeline(graph, self._request_frame)
         self.timeline.grid(row=0, column=0, sticky="nsew")
         # 两个原生滑块分别对应绘图区的横轴和纵轴。
-        time_scroll = ttk.Scrollbar(graph, orient="horizontal", style="Timeline.Horizontal.TScrollbar",
-                                    command=self.timeline.scroll_x)
+        time_scroll = ttk.Scrollbar(graph, orient="horizontal", command=self.timeline.scroll_x)
         time_scroll.grid(row=1, column=0, sticky="ew")
-        value_scroll = ttk.Scrollbar(graph, orient="vertical", style="Timeline.Vertical.TScrollbar",
-                                     command=self.timeline.scroll_y)
+        value_scroll = ttk.Scrollbar(graph, orient="vertical", command=self.timeline.scroll_y)
         value_scroll.grid(row=0, column=1, sticky="ns")
         self.timeline.attach_scrollbars(time_scroll, value_scroll)
         for title, steps in (("+", 1), ("−", -1)):
@@ -219,8 +224,10 @@ class App:
         self.timebase_combo.pack(side="right", padx=(5, 0))
         self.timebase_combo.bind("<<ComboboxSelected>>", lambda _event: self.timeline.set_timebase(
             TIMEBASE_US[self.timebase_combo.current()]))
-        for title, action in (("跟随最新", self.timeline.set_follow), ("适应全段", self.timeline.fit)):
-            button = ttk.Button(toolbar, text=title, command=action, width=8)
+        # 纵轴自动量程和横轴全段各有入口，按钮用文字宽度以给窄窗口腾出空间。
+        for title, action in (("跟随最新", self._follow_latest), ("适应纵轴", self.timeline.fit_y),
+                              ("适应横轴", self.timeline.fit_x)):
+            button = ttk.Button(toolbar, text=title, command=action)
             button.pack(side="right", padx=(5, 0))
         # 操作提示与游标读数移到标题旁，腾出此前底部提示占用的绘图高度。
         self.chart_note = label(toolbar, CHART_HELP, 9, MUTED, anchor="w")
@@ -236,13 +243,20 @@ class App:
         self.metrics.pack(side="left", padx=10)
         self.export_button = ttk.Button(header, text="导出 CSV", command=self.export)
         self.export_button.pack(side="right")
-        self.table = ttk.Treeview(samples, show="headings", selectmode="browse", height=6)
-        self.table.pack(fill="x", padx=12)
-        scroll = ttk.Scrollbar(samples, orient="horizontal", command=self.table.xview)
-        scroll.pack(fill="x", padx=12, pady=(0, 7))
+        table_frame = tk.Frame(samples, bg="white")
+        table_frame.pack(fill="x", padx=12, pady=(0, 7))
+        table_frame.columnconfigure(0, weight=1)
+        self.table = ttk.Treeview(table_frame, show="headings", selectmode="browse", height=SAMPLE_ROWS)
+        self.table.grid(row=0, column=0, sticky="ew")
+        scroll = ttk.Scrollbar(table_frame, orient="horizontal", command=self.table.xview)
+        scroll.grid(row=1, column=0, sticky="ew")
+        # 纵向滑块直接操作缓冲区页码，Treeview 只保存屏幕显示的几行。
+        self.sample_scroll = ttk.Scrollbar(table_frame, orient="vertical", command=self._scroll_samples)
+        self.sample_scroll.grid(row=0, column=1, sticky="ns")
         self.table.configure(xscrollcommand=scroll.set)
+        for widget in (self.table, self.sample_scroll):
+            widget.bind("<MouseWheel>", self._wheel_samples)
         self.table.bind("<<TreeviewSelect>>", self._table_selected)
-        self._table_rows = {}
         self._table_columns(())
 
     def _sync_controls(self):
@@ -256,28 +270,36 @@ class App:
         self.start_button.configure(state="normal" if idle and self.channels and
                                     self.probe_combo.current() >= 0 else "disabled")
         self.stop_button.configure(state="normal" if busy and not self.sampling.stopping else "disabled")
-        channels = self.channels
-        self.timeline.channels = tuple(channels)
+        channels = tuple(self.channels)
+        # 开始、连接成功、停止都会切换控件状态，只在通道列表内容变动时重建行。
+        if channels != self._shown_channels:
+            self._show_channels(channels)
+        for button in self._edit_buttons:
+            button.configure(state="normal" if editable else "disabled")
+        self.firmware_button.configure(state="normal" if editable and len(channels) < MAX_CHANNELS else "disabled")
+        self.change_firmware_button.configure(state="normal" if editable and self.firmware_path else "disabled")
+
+    def _show_channels(self, channels):
+        self._shown_channels = self.timeline.channels = channels
         self.channel_count.configure(text=f"{len(channels)} / {MAX_CHANNELS}")
+        self._edit_buttons.clear()
         for child in self.channel_rows.winfo_children():
             child.destroy()
         if not channels:
-            label(self.channel_rows, "添加 RAM 地址或导入固件符号。", 9, MUTED,
+            label(self.channel_rows, "从目标固件的 ELF / AXF 添加变量。", 9, MUTED,
                   wraplength=220, justify="left").pack(anchor="w", pady=6)
         for index, channel in enumerate(channels):
             row = tk.Frame(self.channel_rows, bg="white", highlightbackground=BORDER, highlightthickness=1)
             row.pack(fill="x", pady=(0, 3))
             tk.Frame(row, bg=COLORS[index], width=4).pack(side="left", fill="y")
-            if editable:
-                ttk.Button(row, text="编辑", width=4,
-                           command=lambda i=index: self.edit_channel(index=i)).pack(side="right", padx=3)
+            button = ttk.Button(row, text="编辑", width=4, command=lambda i=index: self.edit_channel(index=i))
+            button.pack(side="right", padx=3)
+            self._edit_buttons.append(button)
             name = channel.name if len(channel.name) < 20 else channel.name[:19] + "…"
             label(row, name, 9, bold=True, anchor="w").pack(fill="x", padx=6)
             label(row, f"{channel.kind}  ·  0x{channel.address:08X}", 8, MUTED, anchor="w").pack(fill="x", padx=6)
             for widget in (row, *row.winfo_children()):
                 widget.bind("<MouseWheel>", self._scroll_channels)
-        for button in (self.address_button, self.firmware_button):
-            button.configure(state="normal" if editable and len(channels) < MAX_CHANNELS else "disabled")
 
     def scan(self):
         # 程序启动后立即枚举真实探针，插拔后可手动重新扫描。
@@ -308,7 +330,7 @@ class App:
 
     def _save_channel_list(self, channels, window):
         try:
-            save_channels(self.settings_path, channels)
+            save_settings(self.settings_path, channels, self.firmware_path)
         except OSError as exc:
             messagebox.showerror("无法保存通道", str(exc), parent=window)
             return False
@@ -318,14 +340,13 @@ class App:
         self._sync_controls()
         return True
 
-    def edit_channel(self, index=None, symbol=None):
+    def edit_channel(self, *, index=None, symbol=None):
         original = self.channels[index] if index is not None else None
         window = self._dialog("编辑通道" if original else "添加通道")
-        defaults = ("", "0x20000000", "u32")
-        kinds = tuple(FORMATS)
         if original:
             defaults = (original.name, f"0x{original.address:08X}", original.kind)
-        elif symbol:
+            kinds = tuple(FORMATS)
+        else:
             # 缺少调试类型时只给出同宽候选，留空等待确认，避免把 float 默认为整数。
             defaults = (symbol.name, f"0x{symbol.address:08X}", symbol.kind or "")
             kinds = tuple(kind for kind, decoder in FORMATS.items() if decoder.size == symbol.size)
@@ -374,17 +395,35 @@ class App:
             ttk.Button(bar, text="移除通道", command=remove).pack(side="left")
         window.bind("<Return>", lambda _event: save())
 
-    def import_symbols(self):
-        path = filedialog.askopenfilename(parent=self.root, title="选择固件符号文件",
-                                          filetypes=[("Arm ELF / AXF", "*.elf *.axf *.out"), ("全部文件", "*")])
-        if not path:
-            return
+    def import_symbols(self, *, change=False):
+        path = self.firmware_path
+        if change or path is None:
+            chosen = filedialog.askopenfilename(parent=self.root, title="选择固件符号文件",
+                                                initialdir=str(path.parent) if path else None,
+                                                filetypes=[("Arm ELF / AXF", "*.elf *.axf *.out"), ("全部文件", "*")])
+            if not chosen:
+                return
+            path = Path(chosen)
+
         try:
-            symbols = load_symbols(path)
+            stat = path.stat()
+            # 同一路径重新编译后重新解析，从新固件取成员地址和类型。
+            key = path, stat.st_mtime_ns, stat.st_size
+            if not self._firmware_cache or self._firmware_cache[0] != key:
+                self._firmware_cache = key, load_symbols(path)
+            symbols = self._firmware_cache[1]
+            if path != self.firmware_path:
+                # 新文件解析和保存都成功后才替换上次选定的路径。
+                save_settings(self.settings_path, self.channels, path)
+                self.firmware_path = path
+                self.settings_error = ""
+                self.change_firmware_button.configure(state="normal")
         except Exception as exc:
-            messagebox.showerror("无法导入固件", str(exc), parent=self.root)
+            messagebox.showerror("无法导入固件", f"{path}\n{exc}", parent=self.root)
             return
-        window = self._dialog(f"固件符号 · {Path(path).name}", 650, 450)
+        if len(self.channels) >= MAX_CHANNELS:
+            return
+        window = self._dialog(f"固件符号 · {path.name}", 650, 450)
         label(window, "按名称或结构体成员路径查找 RAM 变量", 9, MUTED, anchor="w").pack(
             fill="x", padx=15, pady=(10, 2))
         search = tk.StringVar()
@@ -583,6 +622,9 @@ class App:
         self.table.delete(*self.table.get_children())
         self._table_rows = {}
         self._table_key = None
+        self._sample_start = None  # None 表示实时跟随最后一页。
+        self._sample_view = (0, 0, 0)
+        self.sample_scroll.set(0, 1)
         columns = ("seq", "time", "read", "missed", *(f"ch{i}" for i in range(len(channels))))
         headings = ("序号", "时间 (µs)", "读取 (µs)", "漏点", *(ch.name for ch in channels))
         self.table.configure(columns=columns)
@@ -595,6 +637,30 @@ class App:
         row = self._table_rows.get(picked[0]) if picked else None
         if row is not None and row != self.timeline.selected:
             self.timeline.select(row)
+
+    def _follow_latest(self):
+        self._sample_start = None
+        self.timeline.set_follow()
+        self._refresh_samples()
+
+    def _wheel_samples(self, event):
+        if event.delta:
+            # 按 Windows 滚轮分度移动行，保留触控板发出的细小滚动量。
+            units = max(1, abs(event.delta) // 120) * 3
+            self._scroll_samples("scroll", -units if event.delta > 0 else units, "units")
+        return "break"
+
+    def _scroll_samples(self, action, amount, unit=None):
+        first, start, length = self._sample_view
+        if length <= SAMPLE_ROWS:
+            return
+        last = first + length - SAMPLE_ROWS
+        if action == "moveto":
+            desired = first + round(float(amount) * length)
+        else:
+            desired = start + int(amount) * (SAMPLE_ROWS - 1 if unit == "pages" else 1)
+        self._sample_start = None if desired >= last else max(first, desired)
+        self._refresh_samples()
 
     def _begin_frame_timer_resolution(self):
         # Windows 10 2004 起支持进程级分辨率。采样绘图期间申请 1 ms，停止后成对释放。
@@ -629,7 +695,7 @@ class App:
         self._refresh_chart_header()
         if self.timeline.selected is not self._rendered_cursor:
             self._rendered_cursor = self.timeline.selected
-            self._refresh_samples()
+            self._refresh_samples(focus=self._rendered_cursor)
         # 绘制时间计入帧周期。超时直接跳到下一个时间点，避免连续补画。
         self._frame_deadline_ns += FRAME_PERIOD_NS
         now = time.perf_counter_ns()
@@ -658,20 +724,29 @@ class App:
         if self.chart_note.cget("text") != note:
             self.chart_note.configure(text=note)
 
-    def _refresh_samples(self):
+    def _refresh_samples(self, *, focus=None):
         selected = self.timeline.selected
         capture = self.capture
-        bounds = capture.bounds() if capture else None
-        self.export_button.configure(state="normal" if bounds else "disabled")
-        if not bounds:
+        if capture is None:
+            self.export_button.configure(state="disabled")
             self.metrics.configure(text="")
             return
-        begin = selected.sequence if selected else None
-        key = (bounds, begin)
+        # 新游标跳到对应页。浏览历史时页首保持稳定，直到用户滚回末尾或缓冲覆盖该页。
+        sequence = focus.sequence if focus and str(focus.sequence) not in self._table_rows else None
+        if focus:
+            self._sample_start = self._sample_view[1]
+        first, start, length, rows = capture.page(SAMPLE_ROWS, start=self._sample_start, sequence=sequence)
+        if self._sample_start is not None:
+            self._sample_start = start
+        self._sample_view = (first, start, length)
+        self.export_button.configure(state="normal" if length else "disabled")
+        if not length:
+            self.metrics.configure(text="")
+            return
+        self.sample_scroll.set((start - first) / length, (start - first + len(rows)) / length)
+        key = (start, len(rows), selected.sequence if selected else None)
         if key != self._table_key:
             self._table_key = key
-            # 无游标时取末尾样本，选中后显示游标附近的样本行。
-            rows = capture.around(begin, count=6)
             self.table.delete(*self.table.get_children())
             self._table_rows = {str(row.sequence): row for row in rows}
             for ident, row in self._table_rows.items():

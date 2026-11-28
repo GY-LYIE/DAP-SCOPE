@@ -39,10 +39,12 @@ def _run_worker(uid: str, clock_hz: int, channels: tuple[Channel, ...], rate_hz:
     error = ""
     try:
         # 探针的打开、读取和断开都在同一子进程内进行。
-        with open_reader(uid, clock_hz, channels) as read:
-            if not stop.is_set():
-                outbox.put(("connected", None), timeout=2)
-                record(sink, stop, read)
+        # 连接前已点击停止时直接收尾，避免等待一次无用的 SWD 附加。
+        if not stop.is_set():
+            with open_reader(uid, clock_hz, channels) as read:
+                if not stop.is_set():
+                    outbox.put(("connected", None), timeout=2)
+                    record(sink, stop, read)
     except queue.Full:
         error = "界面未及时接收样本，传输队列已满，采样已停止。"
     except Exception as exc:
@@ -76,17 +78,22 @@ class SamplingProcess:
 
     def start(self):
         try:
-            self._process.start()
+            # Windows 的 spawn 会创建进程并写入启动数据，交给接收线程以免阻塞 Tk。
+            threading.Thread(target=self._launch, name="DAP Scope 样本接收", daemon=True).start()
         except Exception:
             self._outbox.close()
             self._process.close()
             raise
+
+    def _launch(self):
         try:
-            threading.Thread(target=self._receive, name="DAP Scope 样本接收", daemon=True).start()
-        except Exception:
-            self.request_stop()
-            self._reap()
-            raise
+            self._process.start()
+        except Exception as exc:
+            self._outbox.close()
+            self._process.close()
+            self._messages.put(("stopped", f"启动采样进程失败 · {str(exc) or type(exc).__name__}"))
+            return
+        self._receive()
 
     def request_stop(self):
         if not self.stopping:

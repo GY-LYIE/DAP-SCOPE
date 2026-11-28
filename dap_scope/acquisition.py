@@ -116,12 +116,21 @@ class Capture:
             return min(visible, key=lambda sample: abs(sample.time_us - time_us), default=None)
 
     def around(self, sequence: int | None, count: int) -> list[Sample]:
+        return self.page(count, sequence=sequence)[3]
+
+    def page(self, count: int, *, start: int | None = None,
+             sequence: int | None = None) -> tuple[int, int, int, list[Sample]]:
+        # 滑块按实际写入行数计量，漏点序号不占行。绝对行号在环形缓冲覆盖时保持稳定。
         with self._lock:
             length = len(self._rows)
-            index = (length if sequence is None else
-                     bisect.bisect_left(self._rows, sequence, key=lambda row: row.sequence))
-            start = max(0, min(length - count, index - count // 2))
-            return [self._rows[i] for i in range(start, min(length, start + count))]
+            first = self._count - length
+            if sequence is not None:
+                index = bisect.bisect_left(self._rows, sequence, key=attrgetter("sequence")) - count // 2
+            else:
+                index = length if start is None else start - first
+            offset = max(0, min(length - count, index))
+            rows = [self._rows[i] for i in range(offset, min(length, offset + count))]
+            return first, first + offset, length, rows
 
     def snapshot(self) -> list[Sample]:
         with self._lock:

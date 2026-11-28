@@ -1,4 +1,5 @@
 import json
+import sys
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -6,15 +7,29 @@ from tempfile import NamedTemporaryFile
 from .acquisition import MAX_CHANNELS, Channel
 
 
+def _settings_path() -> Path:
+    # 打包后 __file__ 位于临时解包目录，配置必须放在 exe 旁边才能跨次启动保留。
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / ".dap-scope.json"
+    return Path(__file__).resolve().parent.parent / ".dap-scope.json"
+
+
 # 地址随项目保存，VS Code 和终端从不同目录启动时也会读取同一份配置。
-CHANNEL_SETTINGS = Path(__file__).resolve().parent.parent / ".dap-scope.json"
+CHANNEL_SETTINGS = _settings_path()
 
 
-def load_channels(path: Path) -> list[Channel]:
+def load_settings(path: Path) -> tuple[list[Channel], Path | None]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return []
+        return [], None
+    # 旧配置直接存放通道列表，迁移后可在同一个文件中记住固件路径。
+    firmware = None
+    if isinstance(raw, dict):
+        firmware = raw.get("firmware")
+        if firmware is not None and (not isinstance(firmware, str) or not firmware.strip()):
+            raise ValueError("固件路径格式不正确。")
+        raw = raw.get("channels")
     if not isinstance(raw, list) or len(raw) > MAX_CHANNELS:
         raise ValueError("通道配置格式不正确。")
     channels = []
@@ -30,16 +45,18 @@ def load_channels(path: Path) -> list[Channel]:
             raise ValueError("通道配置包含重名变量。")
         names.add(channel.name)
         channels.append(channel)
-    return channels
+    return channels, Path(firmware) if firmware else None
 
 
-def save_channels(path: Path, channels: list[Channel]):
+def save_settings(path: Path, channels: list[Channel], firmware: Path | None):
     # 同目录临时文件写完后再替换，写入失败时保留上一次完整的配置。
     pending = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
     pending_path = Path(pending.name)
     try:
         with pending:
-            json.dump([asdict(channel) for channel in channels], pending, ensure_ascii=False, indent=2)
+            data = {"firmware": str(firmware) if firmware else None,
+                    "channels": [asdict(channel) for channel in channels]}
+            json.dump(data, pending, ensure_ascii=False, indent=2)
             pending.write("\n")
         pending_path.replace(path)
     finally:
