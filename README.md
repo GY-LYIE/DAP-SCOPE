@@ -2,7 +2,16 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-00776C?style=flat-square)](LICENSE)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
+![pyOCD 0.46.1](https://img.shields.io/badge/pyOCD-0.46.1-10263C?style=flat-square)
+
 DAP Scope is a Windows desktop application for observing Cortex-M memory variables through a DAP-Link / CMSIS-DAP probe. It samples variables over SWD with pyOCD and displays them on a shared, zoomable timeline, a synchronized sample table, and CSV export.
+
+![DAP Scope screenshot](docs/images/dap-scope.png)
+
+*UI preview with generated demo samples. Real hardware measurements are reported in [Performance](#performance).*
 
 The UI is built with Tkinter. All channels share one time axis and one value axis, and the waveform and sample table share a single sample cursor.
 
@@ -143,6 +152,10 @@ Results depend on the probe, target, wiring, host load, and channel layout. See 
 ## Limitations
 
 This version covers variable observation only. Breakpoints, single-step, firmware download, power tracing, and instruction tracing are not implemented. Target-side timed snapshots (sampling clocked by the target) are described as a future direction in the Chinese design notes.
+
+## License
+
+Released under the [MIT License](LICENSE). Copyright (c) 2026 y-light.
 
 ## Documentation
 

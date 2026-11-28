@@ -2,7 +2,16 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-00776C?style=flat-square)](LICENSE)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
+![pyOCD 0.46.1](https://img.shields.io/badge/pyOCD-0.46.1-10263C?style=flat-square)
+
 DAP Scope 是一个 Windows 上位机，用于通过 DAP-Link／CMSIS-DAP 探针观察 Cortex-M 目标的内存变量。程序使用 pyOCD 经 SWD 读取变量，并在共享的时间线、同步的样本表和 CSV 导出中呈现数据。
+
+![DAP Scope 界面截图](docs/images/dap-scope.png)
+
+*界面预览使用生成的示例样本；真实硬件测量数据见[性能](#性能)章节。*
 
 界面基于 Tkinter。所有通道共用一条时间轴和一条数值轴，时间线与样本表共用一个样本游标。
 
@@ -141,6 +150,10 @@ CSV 用 UTF-8 BOM 编码，保存导出时缓冲区仍保留的样本。
 ## 当前限制
 
 当前版本覆盖变量观测。断点、单步、固件下载、功耗轨道和指令追踪尚未实现。目标端定时采样（由目标时钟确定节拍）在中文设计文档中作为后续方向描述。
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE)，版权所有 (c) 2026 y-light。
 
 ## 相关文档
 
