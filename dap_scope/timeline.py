@@ -5,6 +5,7 @@ from itertools import pairwise
 from tkinter import font as tk_font
 
 from .acquisition import Capture, Sample
+from .waveform import Waveform
 
 
 INK = "#14263D"
@@ -12,12 +13,13 @@ MUTED = "#50647A"
 BORDER = "#DCE5ED"
 # 以微秒记录每格时间，按 1／2／5 三档递进到长时间记录所需的范围。
 TIMEBASE_US = tuple(step * 10 ** power for power in range(11) for step in (1, 2, 5))
-DEFAULT_TIMEBASE_US = 1_000_000
+DEFAULT_TIMEBASE_US = 100_000  # 每格默认 100 ms，实时观测从较短窗口开始。
+# 第九、十路补齐颜色和线型，使通道列表、曲线和游标使用同一索引。
 COLORS = ("#007D72", "#245DCE", "#9A5017", "#7B44AE",
-          "#AA3A58", "#21698D", "#647315", "#666C9B")
+          "#AA3A58", "#21698D", "#647315", "#666C9B", "#276442", "#A23286")
 # 波形和图例共用线型，曲线重叠时虚线间隔仍可露出下方的通道。
 LINE_DASHES = (None, (8, 4), (3, 3), (10, 3, 3, 3),
-               (5, 3), (11, 4), (2, 4), (7, 3, 2, 3, 2, 3))
+               (5, 3), (11, 4), (2, 4), (7, 3, 2, 3, 2, 3), (12, 3, 2, 3), (4, 3, 4, 6))
 
 
 def display_value(value) -> str:
@@ -32,38 +34,6 @@ def short_time(us: float) -> str:
     if abs(us) >= 1_000:
         return f"{us / 1_000:.5g} ms"
     return f"{us:.0f} µs"
-
-
-def _pixel_points(bucket):
-    # 同像素列保留首尾与最小/最大值，避免缩小时丢失窄尖峰。
-    indices = {0, len(bucket) - 1, min(range(len(bucket)), key=lambda i: bucket[i][1]),
-               max(range(len(bucket)), key=lambda i: bucket[i][1])}
-    return (bucket[i] for i in sorted(indices))
-
-
-def _segments(rows: list[Sample], channel: int, pixel_at):
-    segment = []
-    bucket = []
-    pixel = None
-    for row in rows:
-        value = row.values[channel]
-        valid = value is not None and math.isfinite(value)
-        next_pixel = round(pixel_at(row.time_us))
-        if bucket and (not valid or row.missed_before or next_pixel != pixel):
-            segment.extend(_pixel_points(bucket))
-            bucket.clear()
-        if not valid or row.missed_before:
-            if segment:
-                yield segment
-                segment = []
-        if valid:
-            # 降采样保留时间戳，等刻度标签确定实际边距后再换算成屏幕位置。
-            bucket.append((row.time_us, value))
-            pixel = next_pixel
-    if bucket:
-        segment.extend(_pixel_points(bucket))
-    if segment:
-        yield segment
 
 
 def _tick_step(span: float, divisions: int) -> float:
@@ -146,13 +116,17 @@ class Timeline(tk.Canvas):
         self._auto_y = (-1.0, 1.0)
         self._drag = None
         self._drawn = None
-        self._rows: list[Sample] = []
+        self._waveform = Waveform()
+        self._items = {}
+        self._seen_items = set()
+        self._stack_changed = False
+        self._plot_time = (0, 0)
         self._plot_x = (0, 1)
         self._plot_y: tuple[int, int] | None = None
         self._time_scroll = self._value_scroll = None
         self._legend_font = tk_font.Font(self, family="Microsoft YaHei UI", size=9, weight="bold")
         self._axis_font = tk_font.Font(self, family="Consolas", size=9)
-        self.bind("<Configure>", lambda _event: self.draw())
+        self.bind("<Configure>", lambda _event: self.changed())
         self.bind("<Control-MouseWheel>", self._wheel_x)
         self.bind("<Shift-MouseWheel>", self._wheel_y)
         self.bind("<Button-1>", self._press)
@@ -169,8 +143,8 @@ class Timeline(tk.Canvas):
         self.follow = True
         self.start = 0.0
         self.y_view = None
-        self._rows = []
-        self.draw()
+        self._waveform = Waveform()
+        self.changed()
 
     def set_follow(self):
         self.follow = True
@@ -285,13 +259,40 @@ class Timeline(tk.Canvas):
 
     def _release(self, event):
         drag, self._drag = self._drag, None
-        if not drag or abs(event.x - drag[0]) > 4 or not self._rows:
+        if not drag or abs(event.x - drag[0]) > 4 or not self.capture or not self._plot_y:
             return
         left, right = self._plot_limits()
-        instant = self.start + (event.x - left) * self.span / (right - left)
-        index = bisect.bisect_left(self._rows, instant, key=lambda row: row.time_us)
-        candidates = self._rows[max(0, index - 1):index + 1]
-        self.select(min(candidates, key=lambda row: abs(row.time_us - instant)))
+        start, end = self._plot_time
+        instant = start + (event.x - left) * (end - start) / (right - left)
+        sample = self.capture.nearest(instant, start, end)
+        if sample is not None:
+            self.select(sample)
+
+    def _paint(self, key, kind, layer, *coords, **style):
+        # 复用 Canvas 对象，只有坐标或样式真的变化时才发给 Tcl。
+        self._seen_items.add(key)
+        saved = self._items.get(key)
+        if saved is None:
+            create = getattr(self, f"create_{kind}")
+            item = create(*coords, tags=(layer,), **style)
+            self._stack_changed = True
+        else:
+            item, last_coords, last_style = saved
+            if coords != last_coords:
+                self.coords(item, *coords)
+            if style != last_style:
+                self.itemconfigure(item, **style)
+        self._items[key] = item, coords, style
+        return item
+
+    def _finish_frame(self):
+        for key in self._items.keys() - self._seen_items:
+            item, _, _ = self._items.pop(key)
+            self.delete(item)
+        if self._stack_changed:
+            for layer in ("background", "scales", "legend", "waves", "message_bg", "overlay"):
+                self.tag_raise(layer)
+            self._stack_changed = False
 
     def _draw_legend(self, channels, left, right, y):
         # 图例随窗口宽度换行，采样较多通道时仍能按颜色和线型区分。
@@ -307,8 +308,10 @@ class Timeline(tk.Canvas):
             item_width = 37 + self._legend_font.measure(name)
             if x + item_width > right and x > left:
                 x, y = left, y + row_height
-            self.create_line(x, y, x + 20, y, fill=COLORS[index], width=2, dash=LINE_DASHES[index])
-            self.create_text(x + 25, y, text=name, anchor="w", fill=INK, font=self._legend_font)
+            self._paint(("legend_line", index), "line", "legend", x, y, x + 20, y,
+                        fill=COLORS[index], width=2, dash=LINE_DASHES[index])
+            self._paint(("legend_text", index), "text", "legend", x + 25, y,
+                        text=name, anchor="w", fill=INK, font=self._legend_font)
             x += item_width
         return y
 
@@ -345,24 +348,18 @@ class Timeline(tk.Canvas):
         if state == self._drawn:
             return
         self._drawn = state
-        self.delete("all")
-        self._plot_y = None
+        self._seen_items.clear()
+        last_plot_y, self._plot_y = self._plot_y, None
         # 空图也绘制坐标、刻度和网格，控件布局从启动时就与采样状态一致。
         if height < 90 or width < 200:
+            self._finish_frame()
             return
 
-        rows = self._rows = capture.window(self.start, end) if capture else []
-
-        def pixel_at(us):
-            return (us - self.start) * width / self.span
-
-        # 用可见时间窗内所有通道的有效原始值计算共同纵轴。
-        curves = [list(_segments(rows, index, pixel_at)) for index in range(len(channels))]
-        low, high = math.inf, -math.inf
-        for curve in curves:
-            for segment in curve:
-                for _, value in segment:
-                    low, high = min(low, value), max(high, value)
+        curves, low, high = [], math.inf, -math.inf
+        if bounds:
+            # 约 3 个屏幕像素为一列，各通道在该列共用时间分桶并保留峰值。
+            column_us = max(1, math.ceil(self.span / (width // 3)))
+            curves, low, high = self._waveform.curves(capture, self.start, min(last, end), column_us)
         axis_line = self._axis_font.metrics("linespace")
         legend_line = self._legend_font.metrics("linespace")
         legend_y = 2 + legend_line // 2
@@ -384,20 +381,24 @@ class Timeline(tk.Canvas):
                           max((self._axis_font.measure(text) for _, text in ticks), default=0))
         left, right = max(46, label_width + 12), width - 9
         if right - left <= 37:
+            self._finish_frame()
             return
         last_legend_y = self._draw_legend(channels, left, right, legend_y)
         top = last_legend_y + (legend_line + axis_line) // 2 + 2
         if bottom <= top:
+            self._finish_frame()
             return
-        self._plot_x = left, right
+        self._plot_time = self.start, end
         self._plot_y = top, bottom
-        if self._time_scroll is not None:
+        if self._time_scroll is not None and self._plot_x != (left, right):
             self._time_scroll.grid_configure(padx=(left, width - right))
+        self._plot_x = left, right
         scale = (bottom - top) / (y_max - y_min)
         if self._value_scroll is not None:
             lower, upper = self._value_range()
             self._value_scroll.set((upper - y_max) / (upper - lower), (upper - y_min) / (upper - lower))
-            self._value_scroll.grid_configure(pady=(top, height - bottom))
+            if last_plot_y != (top, bottom):
+                self._value_scroll.grid_configure(pady=(top, height - bottom))
 
         def y_at(value):
             return bottom - (value - y_min) * scale
@@ -405,59 +406,74 @@ class Timeline(tk.Canvas):
         def x_at(us):
             return left + (us - self.start) * (right - left) / self.span
 
-        self.create_rectangle(left, top, right, bottom, fill="#F6FAFC", outline=BORDER)
-        self.create_rectangle(left, bottom, right, height, fill="#F0F5F9", outline="")
-        self.create_text(left - 7, legend_y, text="数值", fill=MUTED, anchor="e", font=self._legend_font)
-        for value, text in ticks:
+        self._paint("plot", "rectangle", "background", left, top, right, bottom, fill="#F6FAFC", outline=BORDER)
+        self._paint("ruler", "rectangle", "background", left, bottom, right, height, fill="#F0F5F9", outline="")
+        self._paint("ylabel", "text", "legend", left - 7, legend_y, text="数值",
+                    fill=MUTED, anchor="e", font=self._legend_font)
+        for slot, (value, text) in enumerate(ticks):
             y = y_at(value)
-            self.create_line(left, y, right, y, fill="#B9CBD9" if value == 0 else "#DCE8EF")
-            self.create_text(left - 7, y, text=text, fill=MUTED, font=self._axis_font, anchor="e")
+            self._paint(("ygrid", slot), "line", "scales", left, y, right, y,
+                        fill="#B9CBD9" if value == 0 else "#DCE8EF")
+            self._paint(("ytick", slot), "text", "scales", left - 7, y,
+                        text=text, fill=MUTED, font=self._axis_font, anchor="e")
 
         time_scale, time_unit = _time_unit(self.timebase_us)
         # 每个主格划分为五小格，主刻度带时间单位，小刻度只画短线。
         minor_step = self.timebase_us / 5
-        for index in _ruler_ticks(self.start, end, minor_step):
-            if index % 5:
-                x = x_at(index * minor_step)
-                self.create_line(x, bottom, x, bottom + 3, fill="#8CA3B5")
-        for index in _ruler_ticks(self.start, end, self.timebase_us):
+        short_ticks = (index for index in _ruler_ticks(self.start, end, minor_step) if index % 5)
+        for slot, index in enumerate(short_ticks):
+            x = x_at(index * minor_step)
+            self._paint(("minor", slot), "line", "scales", x, bottom, x, bottom + 3, fill="#8CA3B5")
+        for slot, index in enumerate(_ruler_ticks(self.start, end, self.timebase_us)):
             tick = index * self.timebase_us
             x = x_at(tick)
-            self.create_line(x, top, x, bottom, fill="#DCE8EF")
-            self.create_line(x, bottom, x, bottom + 5, fill=MUTED)
+            self._paint(("xgrid", slot), "line", "scales", x, top, x, bottom, fill="#DCE8EF")
+            self._paint(("xtick", slot), "line", "scales", x, bottom, x, bottom + 5, fill=MUTED)
             value = tick // time_scale
             text = f"{value:+d} {time_unit}" if value else f"0 {time_unit}"
             # 轴线靠近右边时，较长的末端标签收进画布，避免被裁切。
             half = (self._axis_font.measure(text) + 2) / 2
             label_x = min(max(x, half), width - half)
-            self.create_text(label_x, bottom + 7 + axis_line // 2, text=text, fill=MUTED, font=self._axis_font)
-        self.create_line(left, top, left, bottom, right, bottom, fill="#9CB2C5")
+            self._paint(("xtext", slot), "text", "scales", label_x, bottom + 7 + axis_line // 2,
+                        text=text, fill=MUTED, font=self._axis_font)
+        self._paint("axes", "line", "scales", left, top, left, bottom, right, bottom, fill="#9CB2C5")
 
         for index, curve in enumerate(curves):
             color = COLORS[index]
-            for segment in curve:
-                visible = (segment,) if self.y_view is None else _clip_curve(segment, y_min, y_max)
-                for points in visible:
-                    coords = [point for instant, value in points for point in (x_at(instant), y_at(value))]
-                    if len(coords) > 2:
-                        self.create_line(*coords, fill=color, width=2, dash=LINE_DASHES[index])
-                    else:
-                        x, dot_y = coords
-                        self.create_oval(x - 2, dot_y - 2, x + 2, dot_y + 2, fill=color, outline="")
+            visible = (points for segment in curve for points in
+                       ((segment,) if self.y_view is None else _clip_curve(segment, y_min, y_max)))
+            for slot, points in enumerate(visible):
+                coords = []
+                for instant, value in points:
+                    x, y = round(x_at(instant)), round(y_at(value))
+                    if len(coords) >= 4 and coords[-1] == coords[-3] == y:
+                        # 小于单个像素的水平变化不重复发送给 Windows Canvas。
+                        coords[-2] = x
+                    elif not coords or coords[-2] != x or coords[-1] != y:
+                        coords.extend((x, y))
+                if len(coords) > 2:
+                    self._paint(("wave", index, slot), "line", "waves", *coords,
+                                fill=color, width=2, dash=LINE_DASHES[index])
+                else:
+                    x, dot_y = coords
+                    self._paint(("dot", index, slot), "oval", "waves",
+                                x - 2, dot_y - 2, x + 2, dot_y + 2, fill=color, outline="")
 
         if not any(curves):
             message = "当前时间范围内无有效样本" if bounds else "等待采样"
-            text = self.create_text((left + right) / 2, (top + bottom) / 2, text=message,
-                                    fill=MUTED, font=("Microsoft YaHei UI", 10))
+            item = self._paint("message", "text", "overlay", (left + right) / 2, (top + bottom) / 2,
+                               text=message, fill=MUTED, font=("Microsoft YaHei UI", 10))
             # 保留空图网格，只在提示文字下方遮住网格线。
-            x0, y0, x1, y1 = self.bbox(text)
-            background = self.create_rectangle(x0 - 5, y0 - 2, x1 + 5, y1 + 2, fill="#F6FAFC", outline="")
-            self.tag_lower(background, text)
+            x0, y0, x1, y1 = self.bbox(item)
+            self._paint("message_bg", "rectangle", "message_bg",
+                        x0 - 5, y0 - 2, x1 + 5, y1 + 2, fill="#F6FAFC", outline="")
         if selected and self.start <= selected.time_us <= end:
             x = x_at(selected.time_us)
-            self.create_line(x, top, x, bottom, fill=INK, dash=(4, 3), width=2)
+            self._paint("cursor", "line", "overlay", x, top, x, bottom, fill=INK, dash=(4, 3), width=2)
             # 同一游标列标出各通道的原始采样值，便于和样本表逐项核对。
             for index, value in enumerate(selected.values):
                 if value is not None and y_min <= value <= y_max:
                     y = y_at(value)
-                    self.create_oval(x - 3, y - 3, x + 3, y + 3, fill=COLORS[index], outline="white")
+                    self._paint(("cursor_dot", index), "oval", "overlay",
+                                x - 3, y - 3, x + 3, y + 3, fill=COLORS[index], outline="white")
+        self._finish_frame()

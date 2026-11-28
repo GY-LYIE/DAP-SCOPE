@@ -1,0 +1,153 @@
+# DAP Scope
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+DAP Scope is a Windows desktop application for observing Cortex-M memory variables through a DAP-Link / CMSIS-DAP probe. It samples variables over SWD with pyOCD and displays them on a shared, zoomable timeline, a synchronized sample table, and CSV export.
+
+The UI is built with Tkinter. All channels share one time axis and one value axis, and the waveform and sample table share a single sample cursor.
+
+> Detailed design and measurement notes are currently written in Chinese. See [Documentation](#documentation).
+
+## Features
+
+- Sample up to **10 memory variables** at **1–2000 Hz** (default 1000 Hz).
+- Data types: `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `f32`.
+- SWD clock configurable from **0.05 MHz to 10 MHz** (default 10 MHz, decimal MHz supported).
+- Add channels by RAM address, or import variables from a matching ELF/AXF file with DWARF debug info.
+- Automatic deduplication of identical reads, block reads for contiguous 32-bit words, and batched transfers for the rest.
+- Shared timeline with per-division time base, wheel zoom/pan, follow-latest, and fit-all.
+- Bidirectional navigation between the waveform and the sample table.
+- CSV export (UTF-8 with BOM) of all retained samples.
+- Channel configuration persisted to `.dap-scope.json` in the project root.
+
+## Requirements
+
+- Windows 10/11 (verified on Windows 11).
+- Python 3.11 or newer with Tkinter (verified on Python 3.14.6).
+- A CMSIS-DAP probe supported by pyOCD, such as WCH-Link (v1 HID and v2 Bulk are handled by pyOCD).
+- A powered Cortex-M target connected over SWDIO, SWCLK, and GND. Connect VTref according to the probe's wiring instructions if the probe provides it.
+
+Dependencies are pinned in [requirements.txt](requirements.txt):
+
+```text
+pyocd==0.46.1
+pyelftools==0.32
+```
+
+## Installation
+
+```powershell
+git clone https://github.com/GY-LYIE/DAP-SCOPE.git
+cd DAP-SCOPE
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+## Running
+
+```powershell
+.\.venv\Scripts\python.exe -m dap_scope
+```
+
+On startup the application shows an empty timeline (time axis, value axis, and grid) while it scans for USB CMSIS-DAP probes. Close any debug session that already owns the probe before sampling.
+
+## Usage
+
+1. **Connect the probe.** Connect SWDIO, SWCLK, and GND to a powered target. If the probe was plugged in after startup, click **Scan**.
+2. **Select a probe** from the scan results.
+3. **Add channels.** Click **Add Address** to enter a RAM address and type, or add variables from an ELF/AXF file matching the target firmware. Up to 10 channels are supported.
+4. **Configure sampling.** Set the sample rate (1–2000 Hz) and SWD clock (0.05–10 MHz), then click **Start**. The defaults are 1000 Hz and 10 MHz. The actual rate depends on the probe, USB, host scheduling, SWD read time, and channel count; check the statistics above the sample table.
+5. **Inspect and export.** Click the waveform to select the nearest sample, or click a table row to move the cursor. After stopping, you can keep browsing and export to CSV. Starting a new capture replaces the previous record.
+
+Channel edits are saved to `.dap-scope.json` in the project root and restored on the next launch. Re-check addresses with the ELF/AXF that matches the current firmware after relinking.
+
+## Timeline Controls
+
+The time base dropdown (`Time / Div`) sets the duration between major ticks. With `5 ms / Div`, major ticks are 5 ms apart (for example `+855 ms`, `+860 ms`) and minor ticks are 1 ms. Units switch automatically between seconds, milliseconds, and microseconds. The initial setting is `100 ms / Div`.
+
+| Action | Effect |
+| --- | --- |
+| `Ctrl` + wheel, or toolbar `+` / `−` | Step through the 1/2/5 time-base sequence and update the dropdown. Wheel zoom centers on the time under the pointer; toolbar changes can keep following the latest sample. |
+| Bottom slider, or drag the plot | Pan the time window. |
+| `Shift` + wheel | Zoom the value axis around the value under the pointer. |
+| Right slider | Pan the value window. |
+| Follow latest | Keep the time window on the newest samples. |
+| Fit all | Choose a time base that contains all retained samples and restore automatic value scaling. |
+
+All channels are overlaid on one plot. The legend distinguishes variables by color and line style. The value axis auto-fits valid raw values in the visible time range; after manual zoom or pan, the selected value range is kept. When channel ranges differ greatly, small curves may appear compressed. Select a sample to read every channel's value in the sample table.
+
+### Adding Variables from ELF/AXF
+
+Import a linked, 32-bit little-endian Arm ELF/AXF file with DWARF debug information. Variables can be searched by member path, for example `foc_dq_i.iq` or `Encoder_ops.data.motor_speed`. The importer uses the variable's fixed RAM address, applies struct/union member offsets, and resolves the underlying scalar type. Recognized variables are added and saved directly; the list shows their sampling type.
+
+For objects that only have an ELF symbol table entry but a supported width, the list marks them as **needs confirmation**, and you choose among same-width types when adding.
+
+The firmware variable list groups variables by struct and union and is collapsed by default. Expand groups to reach members. Searching expands the parent groups of matches; clearing the search restores the previous expansion state. Imported channel names keep the full member path.
+
+Supported today: scalars and byte-addressable members at fixed addresses. Stack variables, register variables, pointer dereferences, array indexing, and bitfields are outside automatic import. Unaligned members of packed structs are split into exact byte-range reads, and a running target may update the value between partial reads. Prefer SRAM addresses that can be accessed in the background; reading peripheral registers may change peripheral state.
+
+## CSV Output
+
+CSV files are UTF-8 with BOM and contain the samples still held in the buffer at export time.
+
+| Column | Meaning |
+| --- | --- |
+| `sequence` | Scheduling sequence number |
+| `time_us` | Sample time relative to the start of the capture |
+| `read_us` | Duration of one read round |
+| `missed_before` | Number of skipped periods before this row |
+| `source` | Always `cmsis-dap` |
+| Remaining columns | One per channel, identified by name, data type, and address |
+
+An empty cell means that channel's read failed for that row.
+
+## Sampling Behavior
+
+- Sampling runs in a separate process that sends samples in batches of about 16 ms (typically 16 rows per batch at 1 kHz).
+- The main process receives batches into a ring buffer that keeps the latest **50,000 rows**; the Tk thread redraws at its own pace.
+- Each row timestamp is the midpoint between the start and end of a full read round.
+- Reads are planned by address and width: identical requests are deduplicated, contiguous 32-bit words use `read_memory_block32`, and other requests are batched through pyOCD.
+- If a batched or block transfer raises `TransferFaultError`, the failing group is re-read individually. Failed channels are left blank. Sampling stops if all rounds fail for five consecutive rounds, or if another connection/read error ends the capture.
+- Missed schedules are recorded as sequence jumps and `missed_before`; the timeline connects across them and they remain in statistics and CSV.
+- The ring buffer wraps, and the UI reports the number of overwritten rows.
+
+## Project Layout
+
+| Path | Purpose |
+| --- | --- |
+| `dap_scope/__main__.py` | Entry point with Windows `freeze_support()` handling. |
+| `dap_scope/app.py` | Tk UI, ~60 fps drawing schedule, controls, sample table, CSV export. |
+| `dap_scope/probe.py` | Exclusive SWD session, read planning, block/batched reads, fault fallback. |
+| `dap_scope/sampling_process.py` | Sampling subprocess, batch transport, lifecycle and shutdown. |
+| `dap_scope/acquisition.py` | Monotonic-clock scheduling, timestamps, ring buffer, statistics. |
+| `dap_scope/timeline.py` | Shared axes, cursor, zoom/pan, drawing. |
+| `dap_scope/waveform.py` | Time-bucket downsampling and incremental waveform updates. |
+| `dap_scope/firmware.py` | ELF/AXF DWARF parsing for fixed addresses, member offsets, grouping, and types. |
+| `dap_scope/settings.py` | Load/save `.dap-scope.json` channel configuration. |
+| `docs/` | Chinese design, measurement, and verification notes. |
+
+## Performance
+
+Measured with a WCH-Link (CMSIS-DAP v2 Bulk, 64-byte packets, SWD only) and a Cortex-M4 target, using 10 MHz SWD:
+
+| Scenario | Result |
+| --- | --- |
+| 8 channels, per-channel synchronous reads (old loop) | 530–590 Hz, 1200–1400 missed / 3000 |
+| 8 channels, batched reads | 994–996 Hz, 11–17 missed / 3000 |
+| 8 contiguous words, block read | 996.6 Hz, 10 missed / 3000 |
+| 4 contiguous words, block read | 998.9 Hz, 3 missed / 3000 |
+| 4 channels, target 2 kHz | 1375 Hz, 1879 missed / 6000 |
+
+Results depend on the probe, target, wiring, host load, and channel layout. See [多通道高速采样](docs/多通道高速采样.md) for the full benchmark and methodology.
+
+## Limitations
+
+This version covers variable observation only. Breakpoints, single-step, firmware download, power tracing, and instruction tracing are not implemented. Target-side timed snapshots (sampling clocked by the target) are described as a future direction in the Chinese design notes.
+
+## Documentation
+
+- [项目文档](docs/项目文档.md) — architecture, UI behavior, verification records.
+- [多通道高速采样（1 kHz）方案与实测](docs/多通道高速采样.md) — benchmark data and optimization history.
+- [WCH-Link 多通道高速采样实测](docs/实测/多通道高速采样实测.md) — latest hardware measurements.
+- [SEGGER Ozone User Manual](https://www.segger.com/downloads/jlink/UM08025_Ozone.pdf)
+- [pyOCD debug probes](https://pyocd.io/docs/debug_probes.html) · [pyOCD session options](https://pyocd.io/docs/options.html)

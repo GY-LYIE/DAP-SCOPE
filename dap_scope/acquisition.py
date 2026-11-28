@@ -6,6 +6,8 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from operator import attrgetter
+from typing import Protocol
 
 
 # Cortex-M 目标使用小端字节序，显式类型也用于界面选项和地址对齐校验。
@@ -15,7 +17,8 @@ FORMATS = {
     "u32": struct.Struct("<I"), "i32": struct.Struct("<i"),
     "f32": struct.Struct("<f"),
 }
-MAX_CHANNELS = 8
+# 保持 8 路常用配置，并允许直接测试 10 路采样。
+MAX_CHANNELS = 10
 BUFFER_ROWS = 50_000
 Value = int | float | None
 
@@ -46,6 +49,13 @@ class Sample:
     values: tuple[Value, ...]
 
 
+class SampleSink(Protocol):
+    # 原地记录和跨进程发批次使用同一采样节拍。
+    rate_hz: int
+
+    def append(self, sample: Sample) -> None: ...
+
+
 @dataclass(frozen=True)
 class Stats:
     count: int
@@ -65,13 +75,19 @@ class Capture:
         self._count = self._missed = self._read_errors = self._first_us = 0
 
     def append(self, sample: Sample):
+        self.append_batch((sample,))
+
+    def append_batch(self, samples: tuple[Sample, ...]):
+        if not samples:
+            return
+        # 每批只持锁一次，时间线可以在批次间读取完整快照。
         with self._lock:
             if not self._count:
-                self._first_us = sample.time_us
-            self._rows.append(sample)
-            self._count += 1
-            self._missed += sample.missed_before
-            self._read_errors += sample.values.count(None)
+                self._first_us = samples[0].time_us
+            self._rows.extend(samples)
+            self._count += len(samples)
+            self._missed += sum(sample.missed_before for sample in samples)
+            self._read_errors += sum(sample.values.count(None) for sample in samples)
 
     def bounds(self) -> tuple[int, int] | None:
         with self._lock:
@@ -90,6 +106,14 @@ class Capture:
                     rows.append(sample)
         rows.reverse()
         return rows
+
+    def nearest(self, time_us: float, start_us: float, end_us: float) -> Sample | None:
+        # 游标直接找缓冲区里的原始样本，避免依赖已抽稀的绘图数据。
+        with self._lock:
+            index = bisect.bisect_left(self._rows, time_us, key=attrgetter("time_us"))
+            candidates = (self._rows[i] for i in range(max(0, index - 1), min(len(self._rows), index + 1)))
+            visible = (sample for sample in candidates if start_us <= sample.time_us <= end_us)
+            return min(visible, key=lambda sample: abs(sample.time_us - time_us), default=None)
 
     def around(self, sequence: int | None, count: int) -> list[Sample]:
         with self._lock:
@@ -121,7 +145,7 @@ class Capture:
                                  sample.missed_before, self.source, *sample.values])
 
 
-def record(capture: Capture, stop: threading.Event,
+def record(capture: SampleSink, stop,
            read: Callable[[float], tuple[Value, ...]]):
     # 每轮以主机单调时钟计时。超期后跳过过期周期，防止连续补采掩盖漏点。
     period = round(1_000_000_000 / capture.rate_hz)

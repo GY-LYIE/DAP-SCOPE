@@ -1,12 +1,16 @@
+import ctypes
 import queue
+import sys
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, font as tk_font, messagebox, ttk
 
-from .acquisition import FORMATS, MAX_CHANNELS, Capture, Channel, record
+from .acquisition import FORMATS, MAX_CHANNELS, Capture, Channel
 from .firmware import load_symbols
-from .probe import list_probes, open_reader
+from .probe import list_probes
+from .sampling_process import SamplingProcess
 from .settings import CHANNEL_SETTINGS, load_channels, save_channels
 from .timeline import BORDER, COLORS, INK, MUTED, TIMEBASE_US, Timeline, display_value, short_time, timebase_label
 
@@ -15,6 +19,8 @@ FONT = "Microsoft YaHei UI"
 PAGE = "#EDF3F7"
 NAVY = "#10263C"
 TEAL = "#00776C"
+FRAME_PERIOD_NS = round(1_000_000_000 / 60)  # 以 60 fps 的绝对时间表安排帧。
+MAX_SAMPLE_RATE_HZ = 2000  # 允许少通道配置测试最高 2 kHz 的目标频率。
 CHART_HELP = "Ctrl+滚轮 缩放时间  ·  Shift+滚轮 缩放数值  ·  拖动平移"
 CHART_SHORT_HELP = "Ctrl+滚轮 横轴 · Shift+滚轮 纵轴"
 
@@ -39,8 +45,9 @@ class App:
         self._style()
 
         self.probe_choice = tk.StringVar()
-        self.rate = tk.StringVar(value="100")
-        self.clock = tk.StringVar(value="1000")
+        # 输入栏直接使用 MHz，默认选用 WCH-Link 已实测的 10 MHz。
+        self.rate = tk.StringVar(value="1000")
+        self.clock = tk.StringVar(value="10")
         self.status = tk.StringVar(value="就绪")
         self.detail = tk.StringVar()
         self.settings_path = settings_path
@@ -53,15 +60,20 @@ class App:
             self.settings_error = str(exc)
         self.probes: list[tuple[str, str]] = []
         self.capture: Capture | None = None
-        self.stop_event: threading.Event | None = None
+        self.sampling: SamplingProcess | None = None
         self.messages = queue.SimpleQueue()
         self.scanning = False
         self.closing = False
         self._table_key = None
-        self._poll_timer = None
+        self._poll_timer = self._sample_timer = self._frame_timer = None
+        self._frame_deadline_ns = 0
+        self._frame_timer_api = None
+        self._rendered_cursor = None
         self._layout()
         self.scan()
         self._poll()
+        self._sample_tick()
+        self._request_frame()
 
     def _style(self):
         style = ttk.Style(self.root)
@@ -133,7 +145,7 @@ class App:
         self.scan_button = ttk.Button(probe_row, text="扫描", command=self.scan)
         self.scan_button.pack(side="left", padx=(6, 0))
         label(content, "目标频率 (Hz)", 9, MUTED).grid(row=5, column=0, sticky="w")
-        label(content, "SWD 时钟 (kHz)", 9, MUTED).grid(row=5, column=1, sticky="w", padx=(7, 0))
+        label(content, "SWD 时钟 (MHz)", 9, MUTED).grid(row=5, column=1, sticky="w", padx=(7, 0))
         self.rate_entry = ttk.Entry(content, textvariable=self.rate, width=8, font=(FONT, 10))
         self.rate_entry.grid(row=6, column=0, sticky="ew", pady=(3, 10))
         self.clock_entry = ttk.Entry(content, textvariable=self.clock, width=8, font=(FONT, 10))
@@ -187,7 +199,7 @@ class App:
         graph.pack(fill="both", expand=True, padx=4, pady=(0, 5))
         graph.columnconfigure(0, weight=1)
         graph.rowconfigure(0, weight=1)
-        self.timeline = Timeline(graph, self._refresh)
+        self.timeline = Timeline(graph, self._request_frame)
         self.timeline.grid(row=0, column=0, sticky="nsew")
         # 两个原生滑块分别对应绘图区的横轴和纵轴。
         time_scroll = ttk.Scrollbar(graph, orient="horizontal", style="Timeline.Horizontal.TScrollbar",
@@ -234,7 +246,7 @@ class App:
         self._table_columns(())
 
     def _sync_controls(self):
-        busy = self.stop_event is not None
+        busy = self.sampling is not None
         idle = not busy and not self.scanning and not self.closing
         editable = not busy and not self.closing
         self.probe_combo.configure(state="readonly" if idle else "disabled")
@@ -243,7 +255,7 @@ class App:
         self.rate_entry.configure(state="normal" if idle else "disabled")
         self.start_button.configure(state="normal" if idle and self.channels and
                                     self.probe_combo.current() >= 0 else "disabled")
-        self.stop_button.configure(state="normal" if busy and not self.stop_event.is_set() else "disabled")
+        self.stop_button.configure(state="normal" if busy and not self.sampling.stopping else "disabled")
         channels = self.channels
         self.timeline.channels = tuple(channels)
         self.channel_count.configure(text=f"{len(channels)} / {MAX_CHANNELS}")
@@ -269,7 +281,7 @@ class App:
 
     def scan(self):
         # 程序启动后立即枚举真实探针，插拔后可手动重新扫描。
-        if self.scanning or self.stop_event is not None or self.closing:
+        if self.scanning or self.sampling is not None or self.closing:
             return
         self.scanning = True
         self.status.set("正在扫描")
@@ -474,15 +486,18 @@ class App:
         entry.focus_set()
 
     def start(self):
-        if self.stop_event is not None or self.scanning or self.closing:
+        if self.sampling is not None or self.scanning or self.closing:
             return
         try:
             rate = int(self.rate.get())
-            clock = int(self.clock.get())
-            if not 1 <= rate <= 1000 or not 50 <= clock <= 10_000:
+            clock_mhz = float(self.clock.get())
+            if not 1 <= rate <= MAX_SAMPLE_RATE_HZ or not 0.05 <= clock_mhz <= 10:
                 raise ValueError
+            # pyOCD 的 frequency 接收整数 Hz，界面可输入小数 MHz。
+            clock_hz = round(clock_mhz * 1_000_000)
         except ValueError:
-            messagebox.showerror("采样设置", "目标频率为 1–1000 Hz，SWD 时钟为 50–10000 kHz。",
+            messagebox.showerror("采样设置",
+                                 f"目标频率为 1–{MAX_SAMPLE_RATE_HZ} Hz，SWD 时钟为 0.05–10 MHz。",
                                  parent=self.root)
             return
         index = self.probe_combo.current()
@@ -491,37 +506,32 @@ class App:
         channels = tuple(self.channels)
         capture = Capture(channels, rate, "cmsis-dap")
         uid = self.probes[index][0]
-        stop = self.stop_event = threading.Event()
+        # 每次采样启动独立进程，界面只持有本次采集的快照和停止句柄。
+        try:
+            sampler = SamplingProcess(uid, clock_hz, capture, self.messages)
+            sampler.start()
+        except Exception as exc:
+            self.status.set("采样异常")
+            self.detail.set(f"启动采样进程失败 · {str(exc) or type(exc).__name__}")
+            return
+        self.sampling = sampler
         self.status.set("正在连接")
         self.detail.set("正在通过 SWD 附加到目标。")
         self._sync_controls()
 
-        def run():
-            error = None
-            try:
-                # 同一线程独占探针连接、所有读取和断开，避免 SWD 会话并发访问。
-                with open_reader(uid, clock * 1000, channels) as read:
-                    if not stop.is_set():
-                        self.messages.put(("capture", capture))
-                        record(capture, stop, read)
-            except Exception as exc:
-                error = str(exc) or type(exc).__name__
-            finally:
-                self.messages.put(("stopped", error))
-
-        threading.Thread(target=run, daemon=True).start()
-
     def stop(self):
-        if self.stop_event is not None:
-            self.stop_event.set()
+        if self.sampling is not None:
+            self.sampling.request_stop()
             self.status.set("正在停止")
-            self.detail.set("等待当前读取和探针会话结束。")
+            self.detail.set("等待探针断开并接收最后一批样本。")
             self._sync_controls()
 
     def close(self):
-        if self.stop_event is None:
-            if self._poll_timer is not None:
-                self.root.after_cancel(self._poll_timer)
+        if self.sampling is None:
+            self._end_frame_timer_resolution()
+            for timer in (self._poll_timer, self._sample_timer, self._frame_timer):
+                if timer is not None:
+                    self.root.after_cancel(timer)
             self.root.destroy()
             return
         self.closing = True
@@ -550,20 +560,24 @@ class App:
                 self.capture = data
                 self.timeline.set_capture(data)
                 self._table_columns(data.channels)
-                if not self.stop_event.is_set():
+                if not self.sampling.stopping:
+                    self._begin_frame_timer_resolution()
                     self.status.set("正在采样")
                     self.detail.set("采样时间来自主机单调时钟。")
             elif event == "stopped":
-                self.stop_event = None
+                self._end_frame_timer_resolution()
+                # 接收线程已处理末批并回收子进程，才允许再次启动或关闭窗口。
+                self.sampling = None
                 if self.closing:
-                    self.root.destroy()
+                    self.close()
                     return
                 self.status.set("采样异常" if data else "已停止")
                 self.detail.set(f"采样异常 · {data}" if data else "采样已停止，可查看或导出已保留样本。")
             self._sync_controls()
-        self._refresh()
-        # 记录界面定时器，关闭窗口时可取消待执行的回调。
-        self._poll_timer = self.root.after(80, self._poll)
+            self._refresh_samples()
+            self._request_frame()
+        # 队列轮询只处理会话事件，采样表和波形各自定时更新。
+        self._poll_timer = self.root.after(25, self._poll)
 
     def _table_columns(self, channels):
         self.table.delete(*self.table.get_children())
@@ -582,16 +596,70 @@ class App:
         if row is not None and row != self.timeline.selected:
             self.timeline.select(row)
 
-    def _refresh(self):
+    def _begin_frame_timer_resolution(self):
+        # Windows 10 2004 起支持进程级分辨率。采样绘图期间申请 1 ms，停止后成对释放。
+        if sys.platform != "win32" or sys.getwindowsversion().build < 19041 or self._frame_timer_api is not None:
+            return
+        try:
+            api = ctypes.WinDLL("winmm")
+        except OSError:
+            return
+        if api.timeBeginPeriod(1) == 0:
+            self._frame_timer_api = api
+
+    def _end_frame_timer_resolution(self):
+        if self._frame_timer_api is not None:
+            self._frame_timer_api.timeEndPeriod(1)
+            self._frame_timer_api = None
+
+    def _request_frame(self):
+        # 连续拖动、缩放和窗口变化合并到同一帧。
+        if self._frame_timer is None:
+            self._frame_deadline_ns = max(self._frame_deadline_ns, time.perf_counter_ns())
+            self._schedule_frame()
+
+    def _schedule_frame(self):
+        delay_ns = self._frame_deadline_ns - time.perf_counter_ns()
+        delay_ms = max(0, (delay_ns + 999_999) // 1_000_000)
+        self._frame_timer = self.root.after(delay_ms, self._render_frame)
+
+    def _render_frame(self):
+        self._frame_timer = None
         self.timeline.draw()
+        self._refresh_chart_header()
+        if self.timeline.selected is not self._rendered_cursor:
+            self._rendered_cursor = self.timeline.selected
+            self._refresh_samples()
+        # 绘制时间计入帧周期。超时直接跳到下一个时间点，避免连续补画。
+        self._frame_deadline_ns += FRAME_PERIOD_NS
+        now = time.perf_counter_ns()
+        if self._frame_deadline_ns <= now:
+            skipped = (now - self._frame_deadline_ns) // FRAME_PERIOD_NS + 1
+            self._frame_deadline_ns += skipped * FRAME_PERIOD_NS
+        if self.sampling is not None and not self.sampling.stopping and self.timeline.follow:
+            self._schedule_frame()
+
+    def _sample_tick(self):
+        self._sample_timer = None
+        self._refresh_samples()
+        if self.sampling is not None and not self.timeline.follow:
+            # 浏览历史时低频更新滚动范围和环形缓冲边界。
+            self._request_frame()
+        self._sample_timer = self.root.after(250, self._sample_tick)
+
+    def _refresh_chart_header(self):
         index = TIMEBASE_US.index(self.timeline.timebase_us)
         if self.timebase_combo.current() != index:
             self.timebase_combo.current(index)
         selected = self.timeline.selected
         # 小窗口优先保留时基和按钮，标题旁使用较短的快捷键说明。
         help_text = CHART_HELP if self.chart_note.winfo_width() >= self._chart_help_width else CHART_SHORT_HELP
-        self.chart_note.configure(text=(f"游标 {short_time(selected.time_us)}  ·  样本 {selected.sequence:,}"
-                                        if selected else help_text))
+        note = f"游标 {short_time(selected.time_us)}  ·  样本 {selected.sequence:,}" if selected else help_text
+        if self.chart_note.cget("text") != note:
+            self.chart_note.configure(text=note)
+
+    def _refresh_samples(self):
+        selected = self.timeline.selected
         capture = self.capture
         bounds = capture.bounds() if capture else None
         self.export_button.configure(state="normal" if bounds else "disabled")
