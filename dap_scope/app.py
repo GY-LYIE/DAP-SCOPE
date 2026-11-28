@@ -1,0 +1,635 @@
+import queue
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, font as tk_font, messagebox, ttk
+
+from .acquisition import FORMATS, MAX_CHANNELS, Capture, Channel, record
+from .firmware import load_symbols
+from .probe import list_probes, open_reader
+from .settings import CHANNEL_SETTINGS, load_channels, save_channels
+from .timeline import BORDER, COLORS, INK, MUTED, TIMEBASE_US, Timeline, display_value, short_time, timebase_label
+
+
+FONT = "Microsoft YaHei UI"
+PAGE = "#EDF3F7"
+NAVY = "#10263C"
+TEAL = "#00776C"
+CHART_HELP = "Ctrl+滚轮 缩放时间  ·  Shift+滚轮 缩放数值  ·  拖动平移"
+CHART_SHORT_HELP = "Ctrl+滚轮 横轴 · Shift+滚轮 纵轴"
+
+
+def panel(parent):
+    return tk.Frame(parent, bg="white", highlightthickness=1, highlightbackground=BORDER)
+
+
+def label(parent, text="", size=10, color=INK, *, bold=False, **kwargs):
+    return tk.Label(parent, text=text, font=(FONT, size, "bold" if bold else "normal"),
+                    bg=parent.cget("bg"), fg=color, **kwargs)
+
+
+class App:
+    def __init__(self, root, settings_path=CHANNEL_SETTINGS):
+        self.root = root
+        root.title("DAP Scope · DAP-Link 变量采样")
+        root.geometry("1220x820")
+        root.minsize(1020, 725)
+        root.configure(bg=PAGE)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self._style()
+
+        self.probe_choice = tk.StringVar()
+        self.rate = tk.StringVar(value="100")
+        self.clock = tk.StringVar(value="1000")
+        self.status = tk.StringVar(value="就绪")
+        self.detail = tk.StringVar()
+        self.settings_path = settings_path
+        self.settings_error = ""
+        # 通道属于当前项目，启动时恢复名称、地址和数据类型。
+        try:
+            self.channels = load_channels(self.settings_path)
+        except (OSError, ValueError) as exc:
+            self.channels = []
+            self.settings_error = str(exc)
+        self.probes: list[tuple[str, str]] = []
+        self.capture: Capture | None = None
+        self.stop_event: threading.Event | None = None
+        self.messages = queue.SimpleQueue()
+        self.scanning = False
+        self.closing = False
+        self._table_key = None
+        self._poll_timer = None
+        self._layout()
+        self.scan()
+        self._poll()
+
+    def _style(self):
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        self.root.option_add("*TCombobox*Listbox.font", (FONT, 10))
+        style.configure("TButton", font=(FONT, 9), padding=(10, 6), foreground=INK,
+                        background="#F3F7FB", bordercolor=BORDER, relief="flat")
+        style.map("TButton", background=[("active", "#E4EEF6"), ("disabled", "#F6F8FA")])
+        style.configure("Primary.TButton", background=TEAL, bordercolor=TEAL,
+                        foreground="white", font=(FONT, 10, "bold"), padding=(11, 7))
+        style.map("Primary.TButton", background=[("active", "#006357"), ("disabled", "#EDF4F3")],
+                  foreground=[("disabled", MUTED)])
+        for name in ("TEntry", "TCombobox"):
+            style.configure(name, padding=(7, 5), foreground=INK, bordercolor=BORDER,
+                            fieldbackground="white", font=(FONT, 10))
+        style.map("TCombobox", fieldbackground=[("readonly", "white"), ("disabled", "#F4F6F8")],
+                  foreground=[("readonly", INK), ("disabled", MUTED)])
+        style.configure("Treeview", font=(FONT, 9), rowheight=24, foreground=INK,
+                        background="white", fieldbackground="white", bordercolor=BORDER)
+        style.configure("Treeview.Heading", font=(FONT, 9, "bold"), padding=(5, 5),
+                        foreground=INK, background="#EBF2F7")
+        style.map("Treeview", background=[("selected", "#DCEFEA")], foreground=[("selected", INK)])
+        # 只缩细时间线滑块，保留通道和样本表滚动条的原有尺寸。
+        for direction in ("Horizontal", "Vertical"):
+            name = f"Timeline.{direction}.TScrollbar"
+            style.configure(name, arrowsize=9, gripcount=0, relief="flat", background="#AEC1D1",
+                            troughcolor="#EDF3F7", bordercolor=BORDER, lightcolor="#AEC1D1",
+                            darkcolor="#AEC1D1", arrowcolor=MUTED)
+            style.map(name, background=[("pressed", "#829DB2"), ("active", "#96AFC2")])
+
+    def _layout(self):
+        banner = tk.Frame(self.root, bg=NAVY)
+        banner.pack(fill="x")
+        label(banner, "DAP Scope", 22, "white", bold=True).pack(side="left", padx=(22, 13), pady=10)
+        label(banner, "DAP-Link 变量采样", 10, "#C1D9E7").pack(side="left", pady=(6, 0))
+        label(banner, color="#A6E8D9", bold=True, textvariable=self.status).pack(side="right", padx=23)
+
+        outer = tk.Frame(self.root, bg=PAGE)
+        outer.pack(fill="both", expand=True, padx=15, pady=(13, 8))
+        outer.columnconfigure(1, weight=1)
+        outer.rowconfigure(0, weight=1)
+        sidebar = tk.Frame(outer, bg=PAGE, width=267)
+        sidebar.grid(row=0, column=0, sticky="ns", padx=(0, 12))
+        sidebar.pack_propagate(False)
+        workspace = tk.Frame(outer, bg=PAGE)
+        workspace.grid(row=0, column=1, sticky="nsew")
+        self._connection(sidebar)
+        self._channels(sidebar)
+        self._charts(workspace)
+        footer = tk.Frame(self.root, bg=PAGE)
+        footer.pack(fill="x", padx=18, pady=(0, 8))
+        label(footer, color=MUTED, textvariable=self.detail, anchor="w").pack(fill="x")
+
+    def _connection(self, sidebar):
+        card = panel(sidebar)
+        card.pack(fill="x")
+        content = tk.Frame(card, bg="white")
+        content.pack(fill="x", padx=12, pady=11)
+        content.columnconfigure(0, weight=1)
+        content.columnconfigure(1, weight=1)
+        label(content, "采样设置", 12, bold=True).grid(row=0, column=0, sticky="w", pady=(0, 7))
+        label(content, "CMSIS-DAP / SWD", 9, MUTED).grid(row=0, column=1, sticky="e", pady=(0, 7))
+        label(content, "探针", 9, MUTED).grid(row=3, column=0, sticky="w")
+        probe_row = tk.Frame(content, bg="white")
+        probe_row.grid(row=4, columnspan=2, sticky="ew", pady=(3, 8))
+        self.probe_combo = ttk.Combobox(probe_row, textvariable=self.probe_choice, width=12, font=(FONT, 9))
+        self.probe_combo.pack(side="left", fill="x", expand=True)
+        self.probe_combo.bind("<<ComboboxSelected>>", lambda _event: self._sync_controls())
+        self.scan_button = ttk.Button(probe_row, text="扫描", command=self.scan)
+        self.scan_button.pack(side="left", padx=(6, 0))
+        label(content, "目标频率 (Hz)", 9, MUTED).grid(row=5, column=0, sticky="w")
+        label(content, "SWD 时钟 (kHz)", 9, MUTED).grid(row=5, column=1, sticky="w", padx=(7, 0))
+        self.rate_entry = ttk.Entry(content, textvariable=self.rate, width=8, font=(FONT, 10))
+        self.rate_entry.grid(row=6, column=0, sticky="ew", pady=(3, 10))
+        self.clock_entry = ttk.Entry(content, textvariable=self.clock, width=8, font=(FONT, 10))
+        self.clock_entry.grid(row=6, column=1, sticky="ew", padx=(7, 0), pady=(3, 10))
+        self.start_button = ttk.Button(content, text="开始采样", style="Primary.TButton", command=self.start)
+        self.start_button.grid(row=7, column=0, sticky="ew")
+        self.stop_button = ttk.Button(content, text="停止", command=self.stop)
+        self.stop_button.grid(row=7, column=1, sticky="ew", padx=(7, 0))
+
+    def _channels(self, sidebar):
+        card = panel(sidebar)
+        card.pack(fill="both", expand=True, pady=(12, 0))
+        content = tk.Frame(card, bg="white")
+        content.pack(fill="both", expand=True, padx=12, pady=11)
+        top = tk.Frame(content, bg="white")
+        top.pack(fill="x", pady=(0, 8))
+        label(top, "通道", 12, bold=True).pack(side="left")
+        self.channel_count = label(top, color=MUTED, size=9)
+        self.channel_count.pack(side="right")
+        self.firmware_button = ttk.Button(content, text="从 ELF / AXF 添加", command=self.import_symbols)
+        self.firmware_button.pack(side="bottom", fill="x", pady=(7, 0))
+        self.address_button = ttk.Button(content, text="添加地址", command=self.edit_channel)
+        self.address_button.pack(side="bottom", fill="x")
+        # 小窗口也能滚动查看已配置的全部通道，底部添加按钮保持可见。
+        list_panel = tk.Frame(content, bg="white")
+        list_panel.pack(fill="both", expand=True, pady=(0, 7))
+        self.channel_canvas = tk.Canvas(list_panel, bg="white", highlightthickness=0)
+        scroll = ttk.Scrollbar(list_panel, orient="vertical", command=self.channel_canvas.yview)
+        self.channel_canvas.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y", padx=(3, 0))
+        self.channel_canvas.pack(side="left", fill="both", expand=True)
+        self.channel_rows = tk.Frame(self.channel_canvas, bg="white")
+        rows = self.channel_canvas.create_window((0, 0), window=self.channel_rows, anchor="nw")
+        self.channel_rows.bind("<Configure>", lambda _event: self.channel_canvas.configure(
+            scrollregion=self.channel_canvas.bbox("all")))
+        self.channel_canvas.bind("<Configure>", lambda event: self.channel_canvas.itemconfigure(rows, width=event.width))
+        self.channel_canvas.bind("<MouseWheel>", self._scroll_channels)
+        self.channel_rows.bind("<MouseWheel>", self._scroll_channels)
+
+    def _scroll_channels(self, event):
+        self.channel_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+        return "break"
+
+    def _charts(self, workspace):
+        chart = panel(workspace)
+        chart.pack(fill="both", expand=True)
+        toolbar = tk.Frame(chart, bg="white")
+        toolbar.pack(fill="x", padx=10, pady=(5, 2))
+        label(toolbar, "时间线", 13, bold=True).pack(side="left")
+        graph = tk.Frame(chart, bg="white")
+        graph.pack(fill="both", expand=True, padx=4, pady=(0, 5))
+        graph.columnconfigure(0, weight=1)
+        graph.rowconfigure(0, weight=1)
+        self.timeline = Timeline(graph, self._refresh)
+        self.timeline.grid(row=0, column=0, sticky="nsew")
+        # 两个原生滑块分别对应绘图区的横轴和纵轴。
+        time_scroll = ttk.Scrollbar(graph, orient="horizontal", style="Timeline.Horizontal.TScrollbar",
+                                    command=self.timeline.scroll_x)
+        time_scroll.grid(row=1, column=0, sticky="ew")
+        value_scroll = ttk.Scrollbar(graph, orient="vertical", style="Timeline.Vertical.TScrollbar",
+                                     command=self.timeline.scroll_y)
+        value_scroll.grid(row=0, column=1, sticky="ns")
+        self.timeline.attach_scrollbars(time_scroll, value_scroll)
+        for title, steps in (("+", 1), ("−", -1)):
+            button = ttk.Button(toolbar, text=title, command=lambda step=steps: self.timeline.zoom_x(step), width=3)
+            button.pack(side="right", padx=(5, 0))
+        # 每个档位表示相邻主刻度之间的时间，与滚轮及加减按钮使用同一时基。
+        self.timebase_combo = ttk.Combobox(toolbar, values=tuple(map(timebase_label, TIMEBASE_US)),
+                                          state="readonly", width=12, height=14, font=(FONT, 9))
+        self.timebase_combo.current(TIMEBASE_US.index(self.timeline.timebase_us))
+        self.timebase_combo.pack(side="right", padx=(5, 0))
+        self.timebase_combo.bind("<<ComboboxSelected>>", lambda _event: self.timeline.set_timebase(
+            TIMEBASE_US[self.timebase_combo.current()]))
+        for title, action in (("跟随最新", self.timeline.set_follow), ("适应全段", self.timeline.fit)):
+            button = ttk.Button(toolbar, text=title, command=action, width=8)
+            button.pack(side="right", padx=(5, 0))
+        # 操作提示与游标读数移到标题旁，腾出此前底部提示占用的绘图高度。
+        self.chart_note = label(toolbar, CHART_HELP, 9, MUTED, anchor="w")
+        self.chart_note.pack(side="left", fill="x", expand=True, padx=(9, 4))
+        self._chart_help_width = tk_font.Font(font=self.chart_note.cget("font")).measure(CHART_HELP) + 4
+
+        samples = panel(workspace)
+        samples.pack(fill="x", pady=(12, 0))
+        header = tk.Frame(samples, bg="white")
+        header.pack(fill="x", padx=12, pady=(7, 5))
+        label(header, "样本", 12, bold=True).pack(side="left")
+        self.metrics = label(header, size=9, color=MUTED)
+        self.metrics.pack(side="left", padx=10)
+        self.export_button = ttk.Button(header, text="导出 CSV", command=self.export)
+        self.export_button.pack(side="right")
+        self.table = ttk.Treeview(samples, show="headings", selectmode="browse", height=6)
+        self.table.pack(fill="x", padx=12)
+        scroll = ttk.Scrollbar(samples, orient="horizontal", command=self.table.xview)
+        scroll.pack(fill="x", padx=12, pady=(0, 7))
+        self.table.configure(xscrollcommand=scroll.set)
+        self.table.bind("<<TreeviewSelect>>", self._table_selected)
+        self._table_rows = {}
+        self._table_columns(())
+
+    def _sync_controls(self):
+        busy = self.stop_event is not None
+        idle = not busy and not self.scanning and not self.closing
+        editable = not busy and not self.closing
+        self.probe_combo.configure(state="readonly" if idle else "disabled")
+        self.scan_button.configure(state="normal" if idle else "disabled")
+        self.clock_entry.configure(state="normal" if editable else "disabled")
+        self.rate_entry.configure(state="normal" if idle else "disabled")
+        self.start_button.configure(state="normal" if idle and self.channels and
+                                    self.probe_combo.current() >= 0 else "disabled")
+        self.stop_button.configure(state="normal" if busy and not self.stop_event.is_set() else "disabled")
+        channels = self.channels
+        self.timeline.channels = tuple(channels)
+        self.channel_count.configure(text=f"{len(channels)} / {MAX_CHANNELS}")
+        for child in self.channel_rows.winfo_children():
+            child.destroy()
+        if not channels:
+            label(self.channel_rows, "添加 RAM 地址或导入固件符号。", 9, MUTED,
+                  wraplength=220, justify="left").pack(anchor="w", pady=6)
+        for index, channel in enumerate(channels):
+            row = tk.Frame(self.channel_rows, bg="white", highlightbackground=BORDER, highlightthickness=1)
+            row.pack(fill="x", pady=(0, 3))
+            tk.Frame(row, bg=COLORS[index], width=4).pack(side="left", fill="y")
+            if editable:
+                ttk.Button(row, text="编辑", width=4,
+                           command=lambda i=index: self.edit_channel(index=i)).pack(side="right", padx=3)
+            name = channel.name if len(channel.name) < 20 else channel.name[:19] + "…"
+            label(row, name, 9, bold=True, anchor="w").pack(fill="x", padx=6)
+            label(row, f"{channel.kind}  ·  0x{channel.address:08X}", 8, MUTED, anchor="w").pack(fill="x", padx=6)
+            for widget in (row, *row.winfo_children()):
+                widget.bind("<MouseWheel>", self._scroll_channels)
+        for button in (self.address_button, self.firmware_button):
+            button.configure(state="normal" if editable and len(channels) < MAX_CHANNELS else "disabled")
+
+    def scan(self):
+        # 程序启动后立即枚举真实探针，插拔后可手动重新扫描。
+        if self.scanning or self.stop_event is not None or self.closing:
+            return
+        self.scanning = True
+        self.status.set("正在扫描")
+        self.detail.set("正在枚举 USB CMSIS-DAP 探针。")
+        self._sync_controls()
+
+        def scan_task():
+            try:
+                self.messages.put(("probes", list_probes()))
+            except Exception as exc:
+                self.messages.put(("scan_error", str(exc)))
+
+        threading.Thread(target=scan_task, daemon=True).start()
+
+    def _dialog(self, title, width=400, height=260):
+        window = tk.Toplevel(self.root)
+        window.title(title)
+        window.transient(self.root)
+        window.configure(bg="white")
+        window.geometry(f"{width}x{height}+{self.root.winfo_rootx() + 60}+{self.root.winfo_rooty() + 60}")
+        window.grab_set()
+        window.bind("<Escape>", lambda _event: window.destroy())
+        return window
+
+    def _save_channel_list(self, channels, window):
+        try:
+            save_channels(self.settings_path, channels)
+        except OSError as exc:
+            messagebox.showerror("无法保存通道", str(exc), parent=window)
+            return False
+        self.channels = channels
+        self.settings_error = ""
+        window.destroy()
+        self._sync_controls()
+        return True
+
+    def edit_channel(self, index=None, symbol=None):
+        original = self.channels[index] if index is not None else None
+        window = self._dialog("编辑通道" if original else "添加通道")
+        defaults = ("", "0x20000000", "u32")
+        kinds = tuple(FORMATS)
+        if original:
+            defaults = (original.name, f"0x{original.address:08X}", original.kind)
+        elif symbol:
+            # 缺少调试类型时只给出同宽候选，留空等待确认，避免把 float 默认为整数。
+            defaults = (symbol.name, f"0x{symbol.address:08X}", symbol.kind or "")
+            kinds = tuple(kind for kind, decoder in FORMATS.items() if decoder.size == symbol.size)
+        fields = [tk.StringVar(value=value) for value in defaults]
+        for i, title in enumerate(("通道名称", "RAM 地址（十进制或 0x 十六进制）", "数据类型")):
+            label(window, title, 9, MUTED, anchor="w").pack(fill="x", padx=16, pady=(8, 2))
+            field = (ttk.Entry(window, textvariable=fields[i], font=(FONT, 10)) if i < 2 else
+                     ttk.Combobox(window, textvariable=fields[i], values=kinds,
+                                  state="readonly", font=(FONT, 10)))
+            field.pack(fill="x", padx=16)
+            if i == 0:
+                field.focus_set()
+        bar = tk.Frame(window, bg="white")
+        bar.pack(fill="x", padx=16, pady=10)
+
+        def save():
+            try:
+                address_text = fields[1].get().strip()
+                address = int(address_text, 16 if address_text.lower().startswith("0x") else 10)
+            except ValueError:
+                messagebox.showerror("地址无效", "请输入十进制地址或带 0x 前缀的十六进制地址。", parent=window)
+                return
+            try:
+                channel = Channel(fields[0].get().strip(), address, fields[2].get())
+                if any(item.name == channel.name for i, item in enumerate(self.channels) if i != index):
+                    raise ValueError("通道名称已存在。")
+            except ValueError as exc:
+                messagebox.showerror("通道设置", str(exc), parent=window)
+                return
+            # 成功写盘后再切换界面配置，避免保存失败造成重启时找不到变更。
+            channels = self.channels.copy()
+            if index is None:
+                channels.append(channel)
+            else:
+                channels[index] = channel
+            if self._save_channel_list(channels, window) and index is None:
+                self.root.after_idle(lambda: self.channel_canvas.yview_moveto(1))
+
+        def remove():
+            channels = self.channels.copy()
+            del channels[index]
+            self._save_channel_list(channels, window)
+
+        ttk.Button(bar, text="保存", style="Primary.TButton", command=save).pack(side="right")
+        if original:
+            ttk.Button(bar, text="移除通道", command=remove).pack(side="left")
+        window.bind("<Return>", lambda _event: save())
+
+    def import_symbols(self):
+        path = filedialog.askopenfilename(parent=self.root, title="选择固件符号文件",
+                                          filetypes=[("Arm ELF / AXF", "*.elf *.axf *.out"), ("全部文件", "*")])
+        if not path:
+            return
+        try:
+            symbols = load_symbols(path)
+        except Exception as exc:
+            messagebox.showerror("无法导入固件", str(exc), parent=self.root)
+            return
+        window = self._dialog(f"固件符号 · {Path(path).name}", 650, 450)
+        label(window, "按名称或结构体成员路径查找 RAM 变量", 9, MUTED, anchor="w").pack(
+            fill="x", padx=15, pady=(10, 2))
+        search = tk.StringVar()
+        entry = ttk.Entry(window, textvariable=search, font=(FONT, 10))
+        entry.pack(fill="x", padx=15)
+        frame = tk.Frame(window, bg="white")
+        frame.pack(fill="both", expand=True, padx=15, pady=8)
+        # 树列显示折叠层级，其他列保留成员的地址、类型与宽度。
+        tree = ttk.Treeview(frame, columns=("address", "kind", "size"), show="tree headings", selectmode="browse")
+        for key, name, width in (("#0", "变量／成员", 320), ("address", "地址", 125),
+                                 ("kind", "采样类型", 82), ("size", "字节", 56)):
+            tree.heading(key, text=name)
+            tree.column(key, width=width, stretch=key == "#0")
+        tree.tag_configure("group", font=(FONT, 9, "bold"))
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+        note = label(window, size=9, color=MUTED)
+        note.pack(side="left", padx=15)
+        folders = {}
+        open_before_search = set()
+        previous_query = ""
+
+        def populate(*_args):
+            nonlocal previous_query, open_before_search
+            query = search.get().casefold().strip()
+            if not previous_query:
+                open_before_search = {path for path, item in folders.items() if tree.item(item, "open")}
+            previous_query = query
+            tree.delete(*tree.get_children())
+            folders.clear()
+            count = 0
+            for index, symbol in enumerate(symbols):
+                if query not in symbol.name.casefold():
+                    continue
+                parent, parent_path = "", ""
+                for depth, group in enumerate(symbol.groups, start=1):
+                    trail = symbol.groups[:depth]
+                    if trail not in folders:
+                        name = group.path.removeprefix(parent_path + ".") if parent_path else group.path
+                        # 搜索结果展开祖先，清空搜索后恢复之前的手动折叠状态。
+                        folders[trail] = tree.insert(parent, "end", text=name, tags=("group",),
+                                                     values=(f"0x{group.address:08X}",),
+                                                     open=bool(query) or trail in open_before_search)
+                    parent, parent_path = folders[trail], group.path
+                name = symbol.name.removeprefix(parent_path + ".") if parent_path else symbol.name
+                tree.insert(parent, "end", iid=f"variable:{index}", text=name,
+                            values=(f"0x{symbol.address:08X}", symbol.kind or "需确认", symbol.size))
+                count += 1
+            note.configure(text=f"找到 {count} / {len(symbols)} 个变量" if query else f"共 {count} 个变量")
+            update_add_state()
+
+        def selected_item():
+            return next(iter(tree.selection()), "")
+
+        def update_add_state(_event=None):
+            add_button.configure(state="normal" if selected_item().startswith("variable:") else "disabled")
+
+        def add_variable(item):
+            if not item.startswith("variable:"):
+                return
+            symbol = symbols[int(item.removeprefix("variable:"))]
+            if symbol.kind is None or any(item.name == symbol.name for item in self.channels):
+                window.destroy()
+                self.edit_channel(symbol=symbol)
+                return
+            # 已识别类型的标量成员直接添加并保存，不再弹出类型选择窗口。
+            try:
+                channel = Channel(symbol.name, symbol.address, symbol.kind)
+            except ValueError as exc:
+                messagebox.showerror("无法添加变量", str(exc), parent=window)
+                return
+            if self._save_channel_list([*self.channels, channel], window):
+                self.root.after_idle(lambda: self.channel_canvas.yview_moveto(1))
+
+        def double_click(event):
+            item = tree.identify_row(event.y)
+            if item.startswith("variable:"):
+                add_variable(item)
+                return "break"
+
+        def enter(_event):
+            item = selected_item()
+            if item.startswith("variable:"):
+                add_variable(item)
+            elif item:
+                tree.item(item, open=not tree.item(item, "open"))
+            return "break"
+
+        search.trace_add("write", populate)
+        tree.bind("<<TreeviewSelect>>", update_add_state)
+        tree.bind("<Double-Button-1>", double_click)
+        window.bind("<Return>", enter)
+        add_button = ttk.Button(window, text="添加选中变量", style="Primary.TButton",
+                                command=lambda: add_variable(selected_item()))
+        add_button.pack(side="right", padx=15, pady=(0, 10))
+        populate()
+        entry.focus_set()
+
+    def start(self):
+        if self.stop_event is not None or self.scanning or self.closing:
+            return
+        try:
+            rate = int(self.rate.get())
+            clock = int(self.clock.get())
+            if not 1 <= rate <= 1000 or not 50 <= clock <= 10_000:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("采样设置", "目标频率为 1–1000 Hz，SWD 时钟为 50–10000 kHz。",
+                                 parent=self.root)
+            return
+        index = self.probe_combo.current()
+        if not self.channels or not 0 <= index < len(self.probes):
+            return
+        channels = tuple(self.channels)
+        capture = Capture(channels, rate, "cmsis-dap")
+        uid = self.probes[index][0]
+        stop = self.stop_event = threading.Event()
+        self.status.set("正在连接")
+        self.detail.set("正在通过 SWD 附加到目标。")
+        self._sync_controls()
+
+        def run():
+            error = None
+            try:
+                # 同一线程独占探针连接、所有读取和断开，避免 SWD 会话并发访问。
+                with open_reader(uid, clock * 1000, channels) as read:
+                    if not stop.is_set():
+                        self.messages.put(("capture", capture))
+                        record(capture, stop, read)
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+            finally:
+                self.messages.put(("stopped", error))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def stop(self):
+        if self.stop_event is not None:
+            self.stop_event.set()
+            self.status.set("正在停止")
+            self.detail.set("等待当前读取和探针会话结束。")
+            self._sync_controls()
+
+    def close(self):
+        if self.stop_event is None:
+            if self._poll_timer is not None:
+                self.root.after_cancel(self._poll_timer)
+            self.root.destroy()
+            return
+        self.closing = True
+        self.stop()
+
+    def _poll(self):
+        self._poll_timer = None
+        while True:
+            try:
+                event, data = self.messages.get_nowait()
+            except queue.Empty:
+                break
+            if event in ("probes", "scan_error"):
+                self.scanning = False
+                previous = self.probe_choice.get()
+                self.probes = data if event == "probes" else []
+                options = [f"{name} · {uid}" for uid, name in self.probes]
+                self.probe_combo.configure(values=options)
+                self.probe_choice.set(previous if previous in options else next(iter(options), ""))
+                self.status.set("扫描失败" if event == "scan_error" else "就绪")
+                self.detail.set(f"扫描失败 · {data}" if event == "scan_error" else
+                                f"发现 {len(options)} 个探针。" if options else "未发现 CMSIS-DAP 探针。")
+                if self.settings_error:
+                    self.detail.set(f"{self.detail.get()}  未恢复通道配置 · {self.settings_error}")
+            elif event == "capture":
+                self.capture = data
+                self.timeline.set_capture(data)
+                self._table_columns(data.channels)
+                if not self.stop_event.is_set():
+                    self.status.set("正在采样")
+                    self.detail.set("采样时间来自主机单调时钟。")
+            elif event == "stopped":
+                self.stop_event = None
+                if self.closing:
+                    self.root.destroy()
+                    return
+                self.status.set("采样异常" if data else "已停止")
+                self.detail.set(f"采样异常 · {data}" if data else "采样已停止，可查看或导出已保留样本。")
+            self._sync_controls()
+        self._refresh()
+        # 记录界面定时器，关闭窗口时可取消待执行的回调。
+        self._poll_timer = self.root.after(80, self._poll)
+
+    def _table_columns(self, channels):
+        self.table.delete(*self.table.get_children())
+        self._table_rows = {}
+        self._table_key = None
+        columns = ("seq", "time", "read", "missed", *(f"ch{i}" for i in range(len(channels))))
+        headings = ("序号", "时间 (µs)", "读取 (µs)", "漏点", *(ch.name for ch in channels))
+        self.table.configure(columns=columns)
+        for key, name, width in zip(columns, headings, (66, 104, 86, 60, *([115] * len(channels)))):
+            self.table.heading(key, text=name, anchor="w")
+            self.table.column(key, width=width, minwidth=width, stretch=key.startswith("ch"), anchor="w")
+
+    def _table_selected(self, _event):
+        picked = self.table.selection()
+        row = self._table_rows.get(picked[0]) if picked else None
+        if row is not None and row != self.timeline.selected:
+            self.timeline.select(row)
+
+    def _refresh(self):
+        self.timeline.draw()
+        index = TIMEBASE_US.index(self.timeline.timebase_us)
+        if self.timebase_combo.current() != index:
+            self.timebase_combo.current(index)
+        selected = self.timeline.selected
+        # 小窗口优先保留时基和按钮，标题旁使用较短的快捷键说明。
+        help_text = CHART_HELP if self.chart_note.winfo_width() >= self._chart_help_width else CHART_SHORT_HELP
+        self.chart_note.configure(text=(f"游标 {short_time(selected.time_us)}  ·  样本 {selected.sequence:,}"
+                                        if selected else help_text))
+        capture = self.capture
+        bounds = capture.bounds() if capture else None
+        self.export_button.configure(state="normal" if bounds else "disabled")
+        if not bounds:
+            self.metrics.configure(text="")
+            return
+        begin = selected.sequence if selected else None
+        key = (bounds, begin)
+        if key != self._table_key:
+            self._table_key = key
+            # 无游标时取末尾样本，选中后显示游标附近的样本行。
+            rows = capture.around(begin, count=6)
+            self.table.delete(*self.table.get_children())
+            self._table_rows = {str(row.sequence): row for row in rows}
+            for ident, row in self._table_rows.items():
+                self.table.insert("", "end", iid=ident, values=(row.sequence, row.time_us, row.read_us,
+                                  row.missed_before, *(display_value(value) for value in row.values)))
+            if selected and str(selected.sequence) in self._table_rows:
+                self.table.selection_set(str(selected.sequence))
+        stats = capture.stats()
+        self.metrics.configure(text=f"{stats.count:,} 行  ·  {stats.hz:.1f} Hz  ·  漏点 {stats.missed:,}  ·  "
+                                    f"读失败 {stats.read_errors:,}  ·  覆盖 {stats.overwritten:,}")
+
+    def export(self):
+        capture = self.capture
+        if not capture or not capture.bounds():
+            return
+        path = filedialog.asksaveasfilename(parent=self.root, title="导出采样数据", defaultextension=".csv",
+                                            initialfile="dap-scope.csv", filetypes=[("CSV", "*.csv")])
+        if path:
+            try:
+                capture.export(path)
+                self.detail.set(f"已导出 {Path(path).name}")
+            except OSError as exc:
+                messagebox.showerror("导出失败", str(exc), parent=self.root)
+
+
+def main():
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
