@@ -7,6 +7,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from operator import attrgetter
+from statistics import median
 from typing import Protocol
 
 
@@ -20,6 +21,7 @@ FORMATS = {
 # 保持 8 路常用配置，并允许直接测试 10 路采样。
 MAX_CHANNELS = 10
 BUFFER_ROWS = 50_000
+HIGH_RATE_HZ = 2000  # 定速达到 2 kHz 时启用忙等和采样子进程优先级设置。
 Value = int | float | None
 
 
@@ -50,8 +52,8 @@ class Sample:
 
 
 class SampleSink(Protocol):
-    # 原地记录和跨进程发批次使用同一采样节拍。
-    rate_hz: int
+    # 原地记录和跨进程发批次共用采样设置，None 表示最大速率。
+    rate_hz: int | None
 
     def append(self, sample: Sample) -> None: ...
 
@@ -66,7 +68,7 @@ class Stats:
 
 
 class Capture:
-    def __init__(self, channels: tuple[Channel, ...], rate_hz: int, source: str):
+    def __init__(self, channels: tuple[Channel, ...], rate_hz: int | None, source: str):
         self.channels = channels
         self.rate_hz = rate_hz
         self.source = source
@@ -156,30 +158,53 @@ class Capture:
 
 def record(capture: SampleSink, stop,
            read: Callable[[float], tuple[Value, ...]]):
-    # 每轮以主机单调时钟计时。超期后跳过过期周期，防止连续补采掩盖漏点。
-    period = round(1_000_000_000 / capture.rate_hz)
+    # 最大速率没有目标周期，每轮读取并写入后直接开始下一轮。
+    rate_hz = capture.rate_hz
+    period = round(1_000_000_000 / rate_hz) if rate_hz is not None else None
+    # 高频定速为最后 200 µs 留出忙等窗口，吸收部分 Windows sleep 过冲。
+    spin_ns = 200_000 if rate_hz is not None and rate_hz >= HIGH_RATE_HZ else 0
     epoch = deadline = time.perf_counter_ns()
+    # 用最近 15 个实际轮间隔的中位数抵抗偶发停顿，窗口填满后才估算漏点。
+    intervals = deque(maxlen=15)
+    previous_midpoint = None
     sequence = 0
     failures = 0
     while not stop.is_set():
-        wait = (deadline - time.perf_counter_ns()) / 1_000_000_000
-        # 长等待可由停止事件唤醒。最后 20 ms 用 Python 3.11+ 的高分辨率 sleep，
-        # 避免 Windows 上 Event.wait 的计时粒度压低实际频率。
-        if wait > 0.020 and stop.wait(wait - 0.020):
-            return
-        remaining = (deadline - time.perf_counter_ns()) / 1_000_000_000
-        if remaining > 0:
-            time.sleep(remaining)
-        if stop.is_set():
-            return
+        if period is not None:
+            remaining_ns = deadline - time.perf_counter_ns()
+            # 长等待可由停止事件唤醒，最后 20 ms 改用 Python 3.11+ 的高分辨率 sleep。
+            if remaining_ns > 20_000_000:
+                if stop.wait((remaining_ns - 20_000_000) / 1_000_000_000):
+                    return
+                remaining_ns = deadline - time.perf_counter_ns()
+            sleep_ns = remaining_ns - spin_ns
+            if sleep_ns > 0:
+                time.sleep(sleep_ns / 1_000_000_000)
+            if spin_ns:
+                while time.perf_counter_ns() < deadline:
+                    pass
+            if stop.is_set():
+                return
         started = time.perf_counter_ns()
-        missed = max(0, (started - deadline) // period)
-        sequence += missed + 1
-        deadline += (missed + 1) * period
+        missed = 0
+        if period is not None:
+            # 定速模式跳过已过期周期，防止连续补采掩盖漏点。
+            missed = max(0, (started - deadline) // period)
+            deadline += (missed + 1) * period
         values = read((started - epoch) / 1_000_000_000)
         ended = time.perf_counter_ns()
         # 多通道依次读取，记录整轮起止的中点以及读取占用的时间。
-        capture.append(Sample(sequence, (started + ended - 2 * epoch) // 2_000,
+        midpoint = (started + ended) // 2
+        if period is None:
+            if previous_midpoint is not None and midpoint > previous_midpoint:
+                interval = midpoint - previous_midpoint
+                if len(intervals) == intervals.maxlen:
+                    # 当前间隔只进入下一轮的基线。本轮只计超过正常一轮的整段间隔。
+                    missed = max(0, interval // median(intervals) - 1)
+                intervals.append(interval)
+            previous_midpoint = midpoint
+        sequence += missed + 1
+        capture.append(Sample(sequence, (midpoint - epoch) // 1_000,
                               (ended - started) // 1_000, missed, values))
         failures = failures + 1 if all(value is None for value in values) else 0
         if failures >= 5:  # 连续五轮全部读失败时结束采样，并保留已写入的样本。

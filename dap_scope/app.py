@@ -19,8 +19,9 @@ FONT = "Microsoft YaHei UI"
 PAGE = "#EDF3F7"
 NAVY = "#10263C"
 TEAL = "#00776C"
-FRAME_PERIOD_NS = round(1_000_000_000 / 60)  # 以 60 fps 的绝对时间表安排帧。
-MAX_SAMPLE_RATE_HZ = 2000  # 允许少通道配置测试最高 2 kHz 的目标频率。
+FRAME_PERIOD_NS = round(1_000_000_000 / 60)  # 所有采样模式共用 60 fps 绘制节拍。
+MAX_SAMPLE_RATE_HZ = 5000  # 定速档位和手输频率的上限。
+MAX_RATE_OPTION = "最大速率"
 SAMPLE_ROWS = 6  # 表格始终只创建可见行，纵向滑块映射到完整缓冲。
 CHART_HELP = "Ctrl+滚轮 缩放时间  ·  Shift+滚轮 缩放数值  ·  拖动平移"
 CHART_SHORT_HELP = "Ctrl+滚轮 横轴 · Shift+滚轮 纵轴"
@@ -68,6 +69,11 @@ class App:
         self.closing = False
         self._poll_timer = self._sample_timer = self._frame_timer = None
         self._frame_deadline_ns = 0
+        # 实时帧由独立时钟唤醒，画布操作仍由 Tk 主线程执行。
+        self._frame_jobs: queue.SimpleQueue[int | None] = queue.SimpleQueue()
+        self._frame_clock = None
+        self._frame_pending = False
+        root.bind("<<ScopeFrameReady>>", self._render_live_frame)
         self._frame_timer_api = None
         self._rendered_cursor = None
         self._shown_channels = None
@@ -147,10 +153,13 @@ class App:
         self.probe_combo.bind("<<ComboboxSelected>>", lambda _event: self._sync_controls())
         self.scan_button = ttk.Button(probe_row, text="扫描", command=self.scan)
         self.scan_button.pack(side="left", padx=(6, 0))
-        label(content, "目标频率 (Hz)", 9, MUTED).grid(row=5, column=0, sticky="w")
+        label(content, "采样频率 (Hz)", 9, MUTED).grid(row=5, column=0, sticky="w")
         label(content, "SWD 时钟 (MHz)", 9, MUTED).grid(row=5, column=1, sticky="w", padx=(7, 0))
-        self.rate_entry = ttk.Entry(content, textvariable=self.rate, width=8, font=(FONT, 10))
-        self.rate_entry.grid(row=6, column=0, sticky="ew", pady=(3, 10))
+        # 频率栏以 Hz 显示每隔 1 kHz 的定速档位，同时支持手输和最大速率。
+        rate_options = tuple(str(hz) for hz in range(1000, MAX_SAMPLE_RATE_HZ + 1, 1000)) + (MAX_RATE_OPTION,)
+        self.rate_combo = ttk.Combobox(content, textvariable=self.rate, values=rate_options,
+                                       width=8, font=(FONT, 10))
+        self.rate_combo.grid(row=6, column=0, sticky="ew", pady=(3, 10))
         self.clock_entry = ttk.Entry(content, textvariable=self.clock, width=8, font=(FONT, 10))
         self.clock_entry.grid(row=6, column=1, sticky="ew", padx=(7, 0), pady=(3, 10))
         self.start_button = ttk.Button(content, text="开始采样", style="Primary.TButton", command=self.start)
@@ -266,7 +275,7 @@ class App:
         self.probe_combo.configure(state="readonly" if idle else "disabled")
         self.scan_button.configure(state="normal" if idle else "disabled")
         self.clock_entry.configure(state="normal" if editable else "disabled")
-        self.rate_entry.configure(state="normal" if idle else "disabled")
+        self.rate_combo.configure(state="normal" if idle else "disabled")
         self.start_button.configure(state="normal" if idle and self.channels and
                                     self.probe_combo.current() >= 0 else "disabled")
         self.stop_button.configure(state="normal" if busy and not self.sampling.stopping else "disabled")
@@ -528,15 +537,20 @@ class App:
         if self.sampling is not None or self.scanning or self.closing:
             return
         try:
-            rate = int(self.rate.get())
+            rate_text = self.rate.get().strip()
+            # 最大速率传入 None，定速输入继续校验数值范围。
+            rate = None if rate_text == MAX_RATE_OPTION else int(rate_text)
+            if rate is not None and not 1 <= rate <= MAX_SAMPLE_RATE_HZ:
+                raise ValueError
             clock_mhz = float(self.clock.get())
-            if not 1 <= rate <= MAX_SAMPLE_RATE_HZ or not 0.05 <= clock_mhz <= 10:
+            if not 0.05 <= clock_mhz <= 10:
                 raise ValueError
             # pyOCD 的 frequency 接收整数 Hz，界面可输入小数 MHz。
             clock_hz = round(clock_mhz * 1_000_000)
         except ValueError:
             messagebox.showerror("采样设置",
-                                 f"目标频率为 1–{MAX_SAMPLE_RATE_HZ} Hz，SWD 时钟为 0.05–10 MHz。",
+                                 f"请输入 1–{MAX_SAMPLE_RATE_HZ} Hz 或选择「{MAX_RATE_OPTION}」。"
+                                 "SWD 时钟为 0.05–10 MHz。",
                                  parent=self.root)
             return
         index = self.probe_combo.current()
@@ -566,14 +580,21 @@ class App:
             self._sync_controls()
 
     def close(self):
+        self.closing = True
         if self.sampling is None:
+            if self._frame_pending:
+                # 时钟线程可能正在向 Tk 投递事件，等本次投递结束后再销毁窗口。
+                self.root.after(10, self.close)
+                return
             self._end_frame_timer_resolution()
+            if self._frame_clock is not None and self._frame_clock.is_alive():
+                self._frame_jobs.put(None)
+                self._frame_clock.join()
             for timer in (self._poll_timer, self._sample_timer, self._frame_timer):
                 if timer is not None:
                     self.root.after_cancel(timer)
             self.root.destroy()
             return
-        self.closing = True
         self.stop()
 
     def _poll(self):
@@ -680,36 +701,68 @@ class App:
 
     def _request_frame(self):
         # 连续拖动、缩放和窗口变化合并到同一帧。
-        if self._frame_timer is None:
+        if not self.closing and self._frame_timer is None and not self._frame_pending:
             self._frame_deadline_ns = max(self._frame_deadline_ns, time.perf_counter_ns())
             self._schedule_frame()
 
-    def _schedule_frame(self):
+    def _schedule_frame(self, *, live=False):
+        if live:
+            if self._frame_clock is None:
+                self._frame_clock = threading.Thread(
+                    target=self._wait_for_frames, name="DAP Scope 波形时钟", daemon=True)
+                try:
+                    self._frame_clock.start()
+                except RuntimeError:
+                    pass  # 线程启动失败时仍可用 Tk 定时刷新。
+            if self._frame_clock.is_alive():
+                # 每次绘制结束只提交一个时刻，界面忙碌时不会积压待画帧。
+                self._frame_pending = True
+                self._frame_jobs.put(self._frame_deadline_ns)
+                return
         delay_ns = self._frame_deadline_ns - time.perf_counter_ns()
-        delay_ms = max(0, (delay_ns + 999_999) // 1_000_000)
-        self._frame_timer = self.root.after(delay_ms, self._render_frame)
+        if delay_ns <= 0:
+            # 到期时让 Tk 先处理待绘内容，再开始新的一帧。
+            self._frame_timer = self.root.after_idle(self._render_frame)
+        else:
+            delay_ms = (delay_ns + 999_999) // 1_000_000
+            self._frame_timer = self.root.after(delay_ms, self._render_frame)
+
+    def _wait_for_frames(self):
+        while (deadline := self._frame_jobs.get()) is not None:
+            remaining = (deadline - time.perf_counter_ns()) / 1_000_000_000
+            if remaining > 0:
+                time.sleep(remaining)
+            try:
+                # 时钟线程只投递 Tk 事件，波形绘制留在界面线程。
+                self.root.event_generate("<<ScopeFrameReady>>", when="tail")
+            except (tk.TclError, RuntimeError):
+                self._frame_pending = False
+                return
+
+    def _render_live_frame(self, _event):
+        self._frame_pending = False
+        if not self.closing:
+            self._render_frame()
 
     def _render_frame(self):
         self._frame_timer = None
+        # 帧开始时合并已错过的时间点，绘制结束后可立即排队下一帧。
+        now = time.perf_counter_ns()
+        periods = max(1, (now - self._frame_deadline_ns) // FRAME_PERIOD_NS + 1)
+        self._frame_deadline_ns += periods * FRAME_PERIOD_NS
         self.timeline.draw()
         self._refresh_chart_header()
         if self.timeline.selected is not self._rendered_cursor:
             self._rendered_cursor = self.timeline.selected
             self._refresh_samples(focus=self._rendered_cursor)
-        # 绘制时间计入帧周期。超时直接跳到下一个时间点，避免连续补画。
-        self._frame_deadline_ns += FRAME_PERIOD_NS
-        now = time.perf_counter_ns()
-        if self._frame_deadline_ns <= now:
-            skipped = (now - self._frame_deadline_ns) // FRAME_PERIOD_NS + 1
-            self._frame_deadline_ns += skipped * FRAME_PERIOD_NS
         if self.sampling is not None and not self.sampling.stopping and self.timeline.follow:
-            self._schedule_frame()
+            self._schedule_frame(live=True)
 
     def _sample_tick(self):
         self._sample_timer = None
         self._refresh_samples()
-        if self.sampling is not None and not self.timeline.follow:
-            # 浏览历史时低频更新滚动范围和环形缓冲边界。
+        if self.sampling is not None:
+            # 低频更新历史边界，也在时钟投递失败后恢复 Tk 定时绘制。
             self._request_frame()
         self._sample_timer = self.root.after(250, self._sample_tick)
 
@@ -755,7 +808,9 @@ class App:
             if selected and str(selected.sequence) in self._table_rows:
                 self.table.selection_set(str(selected.sequence))
         stats = capture.stats()
-        self.metrics.configure(text=f"{stats.count:,} 行  ·  {stats.hz:.1f} Hz  ·  漏点 {stats.missed:,}  ·  "
+        # 自由运行的漏点由实际间隔推算，在汇总处标出统计口径。
+        missed_label = "估算漏点" if capture.rate_hz is None else "漏点"
+        self.metrics.configure(text=f"{stats.count:,} 行  ·  {stats.hz:.1f} Hz  ·  {missed_label} {stats.missed:,}  ·  "
                                     f"读失败 {stats.read_errors:,}  ·  覆盖 {stats.overwritten:,}")
 
     def export(self):

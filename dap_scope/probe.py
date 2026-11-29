@@ -1,10 +1,17 @@
 import os
 from contextlib import contextmanager, suppress
+from functools import cache
 
 from .acquisition import Channel, FORMATS
 
 
 ReadRequest = tuple[int, int]
+
+
+def _in_sram(start: int, end: int) -> bool:
+    # 通用 Cortex-M 只提供系统地址图。扩大读范围时避开位带别名和外设区。
+    return (0x20000000 <= start <= end < 0x22000000
+            or 0x24000000 <= start <= end < 0x40000000)
 
 
 def _channel_requests(address: int, size: int) -> tuple[ReadRequest, ...]:
@@ -21,17 +28,52 @@ def _channel_requests(address: int, size: int) -> tuple[ReadRequest, ...]:
     return tuple(requests)
 
 
-def _block_groups(requests: tuple[ReadRequest, ...]) -> list[tuple[ReadRequest, ...]]:
-    runs: list[list[ReadRequest]] = []
-    for address, size in sorted(requests):
-        if size != 4:
-            continue
-        if not runs or address != runs[-1][-1][0] + 4:
-            runs.append([])
-        runs[-1].append((address, size))
+def _channel_layout(channel: Channel):
+    decoder = FORMATS[channel.kind]
+    exact = _channel_requests(channel.address, decoder.size)
+    aligned = channel.address & ~3
+    offset = channel.address - aligned
+    # 非对齐的 32 位 SRAM 变量从两个对齐字中截取，原字节读取计划用于故障回退。
+    if decoder.size == 4 and offset and _in_sram(aligned, aligned + 7):
+        return decoder, ((aligned, 4), (aligned + 4, 4)), offset, exact
+    return decoder, exact, 0, ()
 
-    # 纯连续字直接块读。混合布局只拆出至少四字的连续段，避免为短段多做 USB 往返。
-    return [tuple(run) for run in runs if len(run) >= 4 or len(run) == len(requests) > 1]
+
+def _block_groups(requests: tuple[ReadRequest, ...]) -> list[tuple[ReadRequest, ...]]:
+    words = tuple(sorted(request for request in requests if request[1] == 4))
+    narrow = len(requests) - len(words)
+    # 实测混合宽度从 8 个请求起分包，纯 32 位从 10 个起分包。切换宽度会增加 CSW 写。
+    batch_capacity = 7 if narrow else 9
+
+    @cache
+    def best_from(index: int, deferred: int):
+        if index == len(words):
+            # WCH-Link 64 字节包的合批 P50 估算含启动、每请求处理和分包成本。
+            cost = 150 + 75 * deferred + 150 * ((deferred - 1) // batch_capacity) if deferred else 0
+            return cost, ()
+
+        # 未选入块的字和窄位请求共用一批，避免为孤立的近邻再做一次 USB 往返。
+        cost, blocks = best_from(index + 1, deferred + 1)
+        start = words[index][0]
+        for last in range(index + 1, len(words)):
+            address = words[last][0]
+            span = (address - start) // 4 + 1
+            # 相邻变量最多相距 32 字节，WCH-Link 实测从 16 字起出现明显的分包台阶。
+            if address - words[last - 1][0] > 32 or span > 15:
+                break
+            crosses_page = start // 1024 != address // 1024
+            # 跨隙读只用于普通 SRAM，且不跨保守的 1 KiB MEM-AP 自增边界。
+            if span > last - index + 1 and (crosses_page or not _in_sram(start, address + 3)):
+                break
+            rest_cost, rest = best_from(last + 1, deferred)
+            # 由 2–15 字块读的 P50 估算每块启动和每字传输成本，跨页块再计一次启动。
+            page_count = 2 if crosses_page else 1
+            total = rest_cost + 220 * page_count + 19 * span
+            if total < cost:
+                cost, blocks = total, (words[index:last + 1], *rest)
+        return cost, blocks
+
+    return list(best_from(0, narrow)[1])
 
 
 def _read_single(target, request: ReadRequest, transfer_fault) -> int | None:
@@ -47,7 +89,13 @@ def _read_group(target, requests: tuple[ReadRequest, ...], transfer_fault, block
         return (_read_single(target, requests[0], transfer_fault),)
     try:
         if block:
-            return target.read_memory_block32(requests[0][0], len(requests))
+            start = requests[0][0]
+            span = (requests[-1][0] - start) // 4 + 1
+            values = target.read_memory_block32(start, span)
+            # 块里的间隙字只用于合并传输，按原请求对应的下标取值。
+            if span == len(requests):
+                return values
+            return tuple(values[(address - start) // 4] for address, _ in requests)
         # 先登记这一组所有请求，再取回结果，由 pyOCD 按探针包容量发送。
         callbacks = [target.read_memory(address, transfer_size=size * 8, now=False)
                      for address, size in requests]
@@ -57,21 +105,20 @@ def _read_group(target, requests: tuple[ReadRequest, ...], transfer_fault, block
         return tuple(_read_single(target, request, transfer_fault) for request in requests)
 
 
-def _decode_channel(decoder, requests: tuple[ReadRequest, ...], words: dict[ReadRequest, int | None]):
+def _decode_channel(decoder, requests: tuple[ReadRequest, ...], words: dict[ReadRequest, int | None], offset=0):
     data = bytearray()
     for request in requests:
         word = words[request]
         if word is None:
             return None
         data.extend(word.to_bytes(request[1], "little"))
-    return decoder.unpack(data)[0]
+    return decoder.unpack_from(data, offset)[0]
 
 
 def _make_reader(target, channels: tuple[Channel, ...], transfer_fault):
     # 每次连接只构建一次读取计划。相同地址和宽度只读一次，输出按原通道顺序还原。
-    layouts = tuple((FORMATS[channel.kind], _channel_requests(channel.address, FORMATS[channel.kind].size))
-                    for channel in channels)
-    requests = tuple(dict.fromkeys(request for _, parts in layouts for request in parts))
+    layouts = tuple(_channel_layout(channel) for channel in channels)
+    requests = tuple(dict.fromkeys(request for _, parts, _, _ in layouts for request in parts))
     blocks = _block_groups(requests)
     covered = {request for block in blocks for request in block}
     deferred = tuple(request for request in requests if request not in covered)
@@ -83,7 +130,17 @@ def _make_reader(target, channels: tuple[Channel, ...], transfer_fault):
         words: dict[ReadRequest, int | None] = {}
         for requests, block in groups:
             words.update(zip(requests, _read_group(target, requests, transfer_fault, block), strict=True))
-        return tuple(_decode_channel(decoder, parts, words) for decoder, parts in layouts)
+        values = []
+        for decoder, parts, offset, fallback in layouts:
+            value = _decode_channel(decoder, parts, words, offset)
+            if value is None and fallback:
+                # 对齐字仍读失败时只读变量自身的字节，重复的回退请求也只读一次。
+                for request in fallback:
+                    if request not in words:
+                        words[request] = _read_single(target, request, transfer_fault)
+                value = _decode_channel(decoder, fallback, words)
+            values.append(value)
+        return tuple(values)
 
     return read
 

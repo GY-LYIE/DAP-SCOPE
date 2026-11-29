@@ -1,6 +1,6 @@
 # DAP Scope
 
-Updated 2026-11-28
+Updated 2026-11-30
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -21,11 +21,11 @@ The UI is built with Tkinter. All channels share one time axis and one value axi
 
 ## Features
 
-- Sample up to **10 memory variables** at **1–2000 Hz** (default 1000 Hz).
+- Sample up to **10 memory variables** at a fixed rate of **1–5000 Hz** (default 1000 Hz) or at the maximum read rate. The dropdown includes 1, 2, 3, 4, and 5 kHz presets.
 - Data types: `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `f32`.
 - SWD clock configurable from **0.05 MHz to 10 MHz** (default 10 MHz, decimal MHz supported).
 - Add variables from a matching ELF/AXF file and reuse that file on subsequent launches.
-- Automatic deduplication of identical reads, block reads for contiguous 32-bit words, and batched transfers for the rest.
+- Deduplicated read requests, block reads for clustered SRAM addresses, and batched transfers for scattered addresses.
 - Shared timeline with per-division time base, wheel zoom/pan, follow-latest, and fit-all.
 - Bidirectional navigation between the waveform and the sample table.
 - CSV export (UTF-8 with BOM) of all retained samples.
@@ -67,7 +67,7 @@ On startup the application shows an empty timeline (time axis, value axis, and g
 1. **Connect the probe.** Connect SWDIO, SWCLK, and GND to a powered target. If the probe was plugged in after startup, click **Scan**.
 2. **Select a probe** from the scan results.
 3. **Add channels.** Click **Add Variables** to select variables from an ELF/AXF file matching the target firmware. Up to 10 channels are supported.
-4. **Configure sampling.** Set the sample rate (1–2000 Hz) and SWD clock (0.05–10 MHz), then click **Start**. The defaults are 1000 Hz and 10 MHz. The actual rate depends on the probe, USB, host scheduling, SWD read time, and channel count; check the statistics above the sample table.
+4. **Configure sampling.** Enter a fixed rate of 1–5000 Hz, select a preset, or choose **Maximum Rate** (`最大速率`). Set the SWD clock (0.05–10 MHz, default 10 MHz), then click **Start**. The statistics above the sample table show the observed rate.
 5. **Inspect and export.** Hover over the solid, color-coded waveforms to see the nearest sample time and channel values. Click to pin the cursor, or select a row to move it. While pinned, hovering displays the signed time difference between the hovered sample and the pinned sample. Use the wheel or the vertical scrollbar to browse retained samples. After stopping, you can keep browsing and export to CSV. Starting a new capture replaces the previous record.
 
 Channel settings and the selected firmware file are saved in `.dap-scope.json`. **Add Variables** reopens the saved file, and **Change Firmware** opens the file chooser.
@@ -96,7 +96,7 @@ For objects that only have an ELF symbol table entry but a supported width, the 
 
 The firmware variable list groups variables by struct and union and is collapsed by default. Expand groups to reach members. Searching expands the parent groups of matches; clearing the search restores the previous expansion state. Imported channel names keep the full member path.
 
-Supported today: scalars and byte-addressable members at fixed addresses. Stack variables, register variables, pointer dereferences, array indexing, and bitfields are outside automatic import. Unaligned members of packed structs are split into exact byte-range reads, and a running target may update the value between partial reads. Prefer SRAM addresses that can be accessed in the background; reading peripheral registers may change peripheral state.
+Supported today: scalars and byte-addressable members at fixed addresses. Stack variables, register variables, pointer dereferences, array indexing, and bitfields are outside automatic import. Unaligned 32-bit SRAM members can be decoded from two aligned words. Other unaligned members use exact byte-range reads. A running target may update a value between partial reads. Prefer SRAM addresses that can be accessed in the background; reading peripheral registers may change peripheral state.
 
 ## CSV Output
 
@@ -104,10 +104,10 @@ CSV files are UTF-8 with BOM and contain the samples still held in the buffer at
 
 | Column | Meaning |
 | --- | --- |
-| `sequence` | Scheduling sequence number |
+| `sequence` | Sample sequence number |
 | `time_us` | Sample time relative to the start of the capture |
 | `read_us` | Duration of one read round |
-| `missed_before` | Number of skipped periods before this row |
+| `missed_before` | Skipped periods at a fixed rate or estimated gaps at the maximum rate |
 | `source` | Always `cmsis-dap` |
 | Remaining columns | One per channel, identified by name, data type, and address |
 
@@ -116,11 +116,12 @@ An empty cell means that channel's read failed for that row.
 ## Sampling Behavior
 
 - Sampling runs in a separate process that sends samples in batches of about 16 ms (typically 16 rows per batch at 1 kHz).
-- The main process receives batches into a ring buffer that keeps the latest **50,000 rows**; the Tk thread redraws at its own pace.
-- Each row timestamp is the midpoint between the start and end of a full read round.
-- Reads are planned by address and width: identical requests are deduplicated, contiguous 32-bit words use `read_memory_block32`, and other requests are batched through pyOCD.
-- If a batched or block transfer raises `TransferFaultError`, the failing group is re-read individually. Failed channels are left blank. Sampling stops if all rounds fail for five consecutive rounds, or if another connection/read error ends the capture.
-- Missed schedules are recorded as sequence jumps and `missed_before`; the timeline connects across them and they remain in statistics and CSV.
+- The main process receives batches into a ring buffer that keeps the latest **50,000 rows**. Live plotting targets 60 fps at every fixed rate and in Maximum Rate mode.
+- At fixed rates of 2 kHz and above, the sampler busy-waits for up to 200 µs before each deadline and requests higher priority for the Windows sampling process and thread.
+- Maximum Rate reads continuously and records every round. In both modes, each row uses the midpoint of the read round on the host monotonic clock.
+- The read planner uses estimated transfer costs to choose short blocks and a batched transfer. Block reads can span gaps in SRAM.
+- If a block or batch raises `TransferFaultError`, requested addresses in that group are re-read individually. If an aligned word needed by an unaligned channel still fails, the sampler retries the channel's exact byte range. Failed channels are left blank. Sampling stops after five consecutive rounds in which every channel read fails, or on another connection or read error.
+- The fixed rate counts missed target periods. Maximum Rate estimates misses from measured intervals between rounds. Both counts appear as sequence jumps, in the UI summary, and in the CSV column `missed_before`.
 - The ring buffer wraps, and the UI reports the number of overwritten rows.
 
 ## Project Layout
@@ -128,7 +129,7 @@ An empty cell means that channel's read failed for that row.
 | Path | Purpose |
 | --- | --- |
 | `dap_scope/__main__.py` | Entry point with Windows `freeze_support()` handling. |
-| `dap_scope/app.py` | Tk UI, ~60 fps drawing schedule, controls, sample table, CSV export. |
+| `dap_scope/app.py` | Tk UI, 60 fps drawing schedule, controls, sample table, CSV export. |
 | `dap_scope/probe.py` | Exclusive SWD session, read planning, block/batched reads, fault fallback. |
 | `dap_scope/sampling_process.py` | Sampling subprocess, batch transport, lifecycle and shutdown. |
 | `dap_scope/acquisition.py` | Monotonic-clock scheduling, timestamps, ring buffer, statistics. |
@@ -140,7 +141,9 @@ An empty cell means that channel's read failed for that row.
 
 ## Performance
 
-Measured with a WCH-Link (CMSIS-DAP v2 Bulk, 64-byte packets, SWD only) and a Cortex-M4 target, using 10 MHz SWD:
+See [Maximum-rate measurements](docs/实测/多通道高速采样实测.md#最大速率实测) for the current results with contiguous and scattered channel addresses.
+
+The following fixed-rate results were measured on earlier versions with a WCH-Link (CMSIS-DAP v2 Bulk, 64-byte packets, SWD only) and a Cortex-M4 target at 10 MHz SWD.
 
 | Scenario | Result |
 | --- | --- |

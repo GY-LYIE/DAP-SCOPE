@@ -1,23 +1,26 @@
+import ctypes
 import multiprocessing as mp
 import queue
+import sys
 import threading
 import time
+from ctypes import wintypes
 
-from .acquisition import Capture, Channel, Sample, record
+from .acquisition import HIGH_RATE_HZ, Capture, Channel, Sample, record
 from .probe import open_reader
 
 
-BATCH_INTERVAL_US = 16_000  # 接近一帧的长度，批量传输同时保持屏幕延迟低。
+BATCH_INTERVAL_US = 16_000  # 约 16 ms 封批，兼顾跨进程传输次数和界面延迟。
 STOP_TIMEOUT_S = 8  # 允许 USB 读超时和断开，异常挂起时回收本程序创建的子进程。
 
 
 class _BatchSink:
-    def __init__(self, rate_hz, outbox):
+    def __init__(self, rate_hz: int | None, outbox):
         self.rate_hz = rate_hz
         self._outbox = outbox
         self._rows: list[Sample] = []
-        # 低频时一行即可发送，高频还要按时间封批，兼顾达不到设定速率的情况。
-        self._batch_size = max(1, rate_hz * BATCH_INTERVAL_US // 1_000_000)
+        # 定速按目标频率确定行数上限。最大速率靠时间封批，并用 64 行限制单批大小。
+        self._batch_size = 64 if rate_hz is None else max(1, rate_hz * BATCH_INTERVAL_US // 1_000_000)
 
     def append(self, sample: Sample):
         self._rows.append(sample)
@@ -34,7 +37,21 @@ class _BatchSink:
             self._rows.clear()
 
 
-def _run_worker(uid: str, clock_hz: int, channels: tuple[Channel, ...], rate_hz: int, stop, outbox):
+def _raise_windows_sampling_priority():
+    # 只提升采样子进程和当前线程，系统拒绝设置某项优先级时仍继续采样。
+    try:
+        kernel = ctypes.WinDLL("kernel32")
+    except OSError:
+        return
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.GetCurrentThread.restype = wintypes.HANDLE
+    kernel.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel.SetThreadPriority.argtypes = (wintypes.HANDLE, ctypes.c_int)
+    kernel.SetPriorityClass(kernel.GetCurrentProcess(), 0x80)  # HIGH_PRIORITY_CLASS
+    kernel.SetThreadPriority(kernel.GetCurrentThread(), 1)  # THREAD_PRIORITY_ABOVE_NORMAL
+
+
+def _run_worker(uid: str, clock_hz: int, channels: tuple[Channel, ...], rate_hz: int | None, stop, outbox):
     sink = _BatchSink(rate_hz, outbox)
     error = ""
     try:
@@ -43,6 +60,9 @@ def _run_worker(uid: str, clock_hz: int, channels: tuple[Channel, ...], rate_hz:
         if not stop.is_set():
             with open_reader(uid, clock_hz, channels) as read:
                 if not stop.is_set():
+                    # 在通知界面开始前设置优先级，采样进程退出时由 Windows 回收。
+                    if sys.platform == "win32" and rate_hz is not None and rate_hz >= HIGH_RATE_HZ:
+                        _raise_windows_sampling_priority()
                     outbox.put(("connected", None), timeout=2)
                     record(sink, stop, read)
     except queue.Full:
