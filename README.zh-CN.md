@@ -9,7 +9,7 @@
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
 ![pyOCD 0.46.1](https://img.shields.io/badge/pyOCD-0.46.1-10263C?style=flat-square)
 
-DAP Scope 是一个 Windows 上位机，用于通过 DAP-Link／CMSIS-DAP 探针观察 Cortex-M 目标的内存变量。程序使用 pyOCD 经 SWD 读取变量，并在共享的时间线、同步的样本表和 CSV 导出中呈现数据。
+DAP Scope 是一个 Windows 上位机，用于通过 CMSIS-DAP 或原生 SEGGER J-Link 探针观察 Cortex-M 目标的内存变量。程序使用 pyOCD 经 SWD 读取变量，并在共享的时间线、同步的样本表和 CSV 导出中呈现数据。
 
 ![DAP Scope 界面截图](docs/images/dap-scope.png)
 
@@ -21,9 +21,10 @@ DAP Scope 是一个 Windows 上位机，用于通过 DAP-Link／CMSIS-DAP 探针
 
 - 最多采样 **10 路内存变量**，支持定速 **1–5000 Hz**（默认 1000 Hz）和「最大速率」，下拉框提供 1、2、3、4、5 kHz 档位。
 - 支持 `u8`、`i8`、`u16`、`i16`、`u32`、`i32`、`f32` 数据类型。
-- SWD 时钟可设为 **0.05–10 MHz**（默认 10 MHz，支持小数 MHz）。
+- SWD 时钟可请求 **0.05–20 MHz**（默认 10 MHz，支持小数 MHz）。
+- 「设备详情」页签查看调试器、目标芯片型号、内核信息和实际采样性能。支持按硬件 ID 识别 STM32G4 型号范围。[设备详情说明](docs/项目文档.md#设备详情)
 - 从与目标固件匹配的 ELF／AXF 导入变量，自动记住文件路径。
-- 自动去重相同读取请求，局部聚集的 SRAM 地址可用块读，分散地址合批传输。
+- 自动去重相同读取请求并按后端组合块读。CMSIS-DAP 支持分散地址合批传输。
 - 共享时间线支持每格时间档位、滚轮缩放／平移、跟随最新和独立的横轴、纵轴适应。
 - 波形与样本表双向定位。
 - 将缓冲区内的全部样本导出为 CSV（UTF-8 BOM）。
@@ -33,7 +34,7 @@ DAP Scope 是一个 Windows 上位机，用于通过 DAP-Link／CMSIS-DAP 探针
 
 - Windows 10／11（已在 Windows 11 验证）。
 - Python 3.11 或更新版本，需包含 Tkinter（已在 Python 3.14.6 验证）。
-- pyOCD 支持的 CMSIS-DAP 探针，例如 WCH-Link（v1 HID 和 v2 Bulk 由 pyOCD 处理）。
+- pyOCD 支持的 CMSIS-DAP 探针，例如 WCH-Link（v1 HID 或 v2 Bulk），或 USB 原生模式的 J-Link。使用原生模式时需安装对应 Windows 版本的 [SEGGER J-Link 软件包](https://www.segger.com/downloads/jlink/)。
 - 已供电的 Cortex-M 目标，连接 SWDIO、SWCLK 和 GND。若探针有 VTref，按探针接线说明连接目标参考电压。
 
 依赖固定在 [requirements.txt](requirements.txt) 中：
@@ -58,14 +59,14 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m dap_scope
 ```
 
-程序启动时显示空时间线的时间轴、数值轴和网格，同时扫描 USB CMSIS-DAP 探针。采样前请退出正在占用同一探针的调试会话。
+程序启动时显示空时间线，并在一次扫描中查找两类 USB 探针。采样前请退出正在占用同一探针的调试会话。
 
 ## 使用步骤
 
 1. **连接探针。** 将 SWDIO、SWCLK、GND 接到已供电的目标。若探针在启动后插入，点击「扫描」。
-2. **选择探针。** 在扫描结果中选择目标探针。
+2. **选择探针。** 只发现一个探针时自动选中。发现多个时在同一列表选择，程序按该条目显示的后端连接。
 3. **添加通道。** 点击「添加变量」。首次选择与目标固件匹配的 ELF／AXF，然后选择变量。最多可配置 10 路。
-4. **设置采样。** 在频率栏手输 1–5000 Hz，或选择定速档位或「最大速率」。设置 SWD 时钟（0.05–10 MHz，默认 10 MHz）后点击「开始采样」。样本表上方显示实际采样频率。
+4. **设置采样。** 在频率栏手输 1–5000 Hz，或选择定速档位或「最大速率」。设置 SWD 时钟（0.05–20 MHz，默认 10 MHz）后点击「开始采样」。样本表上方显示实际采样频率。
 5. **查看与导出。** 点击波形选择最近样本，点击表格行定位游标。停止后可继续浏览并导出 CSV。成功开始下一次采样会替换上次记录。
 
 `.dap-scope.json` 保存通道和已选固件路径。重启后可直接打开上次的符号列表，点「更换固件…」可切换文件。
@@ -106,7 +107,7 @@ CSV 用 UTF-8 BOM 编码，保存导出时缓冲区仍保留的样本。
 | `time_us` | 当前采样相对时间 |
 | `read_us` | 一轮读耗时 |
 | `missed_before` | 定速跳过的周期数，或最大速率的估算漏点数 |
-| `source` | 固定为 `cmsis-dap` |
+| `source` | 探针后端，值为 `cmsis-dap` 或 `jlink` |
 | 其余列 | 每通道一列，用通道名称、数据类型及地址标识 |
 
 空单元格表示对应通道在该行读取失败。

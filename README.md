@@ -9,7 +9,7 @@ Updated 2026-11-30
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
 ![pyOCD 0.46.1](https://img.shields.io/badge/pyOCD-0.46.1-10263C?style=flat-square)
 
-DAP Scope is a Windows desktop application for observing Cortex-M memory variables through a DAP-Link / CMSIS-DAP probe. It samples variables over SWD with pyOCD and displays them on a shared, zoomable timeline, a synchronized sample table, and CSV export.
+DAP Scope is a Windows desktop application for observing Cortex-M memory variables through a CMSIS-DAP or native SEGGER J-Link probe. It samples variables over SWD with pyOCD and displays them on a shared, zoomable timeline, a synchronized sample table, and CSV export.
 
 ![DAP Scope screenshot](docs/images/dap-scope.png)
 
@@ -23,9 +23,10 @@ The UI is built with Tkinter. All channels share one time axis and one value axi
 
 - Sample up to **10 memory variables** at a fixed rate of **1–5000 Hz** (default 1000 Hz) or at the maximum read rate. The dropdown includes 1, 2, 3, 4, and 5 kHz presets.
 - Data types: `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `f32`.
-- SWD clock configurable from **0.05 MHz to 10 MHz** (default 10 MHz, decimal MHz supported).
+- SWD clock request configurable from **0.05 MHz to 20 MHz** (default 10 MHz, decimal MHz supported).
+- The Device Details tab shows probe information, target identification, CPU features, and measured sampling performance. Hardware IDs identify STM32G4 model families. [Device Details](docs/项目文档.md#设备详情)
 - Add variables from a matching ELF/AXF file and reuse that file on subsequent launches.
-- Deduplicated read requests, block reads for clustered SRAM addresses, and batched transfers for scattered addresses.
+- Deduplicated read requests and block reads. CMSIS-DAP also batches scattered reads.
 - Shared timeline with per-division time base, wheel zoom/pan, follow-latest, and fit-all.
 - Bidirectional navigation between the waveform and the sample table.
 - CSV export (UTF-8 with BOM) of all retained samples.
@@ -35,7 +36,7 @@ The UI is built with Tkinter. All channels share one time axis and one value axi
 
 - Windows 10/11 (verified on Windows 11).
 - Python 3.11 or newer with Tkinter (verified on Python 3.14.6).
-- A CMSIS-DAP probe supported by pyOCD, such as WCH-Link (v1 HID and v2 Bulk are handled by pyOCD).
+- A CMSIS-DAP probe supported by pyOCD, such as WCH-Link (v1 HID or v2 Bulk), or a USB J-Link in native mode. For native mode, install the matching Windows version of the [SEGGER J-Link Software and Documentation Pack](https://www.segger.com/downloads/jlink/).
 - A powered Cortex-M target connected over SWDIO, SWCLK, and GND. Connect VTref according to the probe's wiring instructions if the probe provides it.
 
 Dependencies are pinned in [requirements.txt](requirements.txt):
@@ -60,14 +61,14 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m dap_scope
 ```
 
-On startup the application shows an empty timeline (time axis, value axis, and grid) while it scans for USB CMSIS-DAP probes. Close any debug session that already owns the probe before sampling.
+On startup the application shows an empty timeline while it scans for both types of USB probes in one scan. Close any debug session that already owns the probe before sampling.
 
 ## Usage
 
 1. **Connect the probe.** Connect SWDIO, SWCLK, and GND to a powered target. If the probe was plugged in after startup, click **Scan**.
-2. **Select a probe** from the scan results.
+2. **Select a probe.** The only result is selected automatically. If multiple probes are found, choose one from the list. DAP Scope connects through the backend shown in the list.
 3. **Add channels.** Click **Add Variables** to select variables from an ELF/AXF file matching the target firmware. Up to 10 channels are supported.
-4. **Configure sampling.** Enter a fixed rate of 1–5000 Hz, select a preset, or choose **Maximum Rate** (`最大速率`). Set the SWD clock (0.05–10 MHz, default 10 MHz), then click **Start**. The statistics above the sample table show the observed rate.
+4. **Configure sampling.** Enter a fixed rate of 1–5000 Hz, select a preset, or choose **Maximum Rate** (`最大速率`). Set the SWD clock (0.05–20 MHz, default 10 MHz), then click **Start**. The statistics above the sample table show the observed rate.
 5. **Inspect and export.** Hover over the solid, color-coded waveforms to see the nearest sample time and channel values. Click to pin the cursor, or select a row to move it. While pinned, hovering displays the signed time difference between the hovered sample and the pinned sample. Use the wheel or the vertical scrollbar to browse retained samples. After stopping, you can keep browsing and export to CSV. Starting a new capture replaces the previous record.
 
 Channel settings and the selected firmware file are saved in `.dap-scope.json`. **Add Variables** reopens the saved file, and **Change Firmware** opens the file chooser.
@@ -108,7 +109,7 @@ CSV files are UTF-8 with BOM and contain the samples still held in the buffer at
 | `time_us` | Sample time relative to the start of the capture |
 | `read_us` | Duration of one read round |
 | `missed_before` | Skipped periods at a fixed rate or estimated gaps at the maximum rate |
-| `source` | Always `cmsis-dap` |
+| `source` | Probe backend, `cmsis-dap` or `jlink` |
 | Remaining columns | One per channel, identified by name, data type, and address |
 
 An empty cell means that channel's read failed for that row.

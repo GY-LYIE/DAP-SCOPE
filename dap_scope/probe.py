@@ -1,11 +1,29 @@
 import os
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from functools import cache
 
 from .acquisition import Channel, FORMATS
 
 
 ReadRequest = tuple[int, int]
+PROBE_NAMES = {"cmsis-dap": "CMSIS-DAP", "jlink": "J-Link"}
+
+
+@dataclass(frozen=True)
+class ProbeInfo:
+    # 只把标识传给采样子进程，USB 会话由实际使用它的进程打开。
+    backend: str
+    uid: str
+    description: str
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return self.backend, self.uid
+
+    @property
+    def backend_name(self) -> str:
+        return PROBE_NAMES[self.backend]
 
 
 def _in_sram(start: int, end: int) -> bool:
@@ -76,6 +94,19 @@ def _block_groups(requests: tuple[ReadRequest, ...]) -> list[tuple[ReadRequest, 
     return list(best_from(0, narrow)[1])
 
 
+def _contiguous_word_groups(requests: tuple[ReadRequest, ...]) -> list[tuple[ReadRequest, ...]]:
+    # 原生 J-Link 只合并相邻的 32 位字，分散地址不套用 CMSIS-DAP 的分包成本。
+    runs: list[list[ReadRequest]] = []
+    for request in sorted(requests):
+        address, width = request
+        if width != 4:
+            continue
+        if not runs or address != runs[-1][-1][0] + 4:
+            runs.append([])
+        runs[-1].append(request)
+    return [tuple(run) for run in runs if len(run) > 1]
+
+
 def _read_single(target, request: ReadRequest, transfer_fault) -> int | None:
     address, size = request
     try:
@@ -115,16 +146,20 @@ def _decode_channel(decoder, requests: tuple[ReadRequest, ...], words: dict[Read
     return decoder.unpack_from(data, offset)[0]
 
 
-def _make_reader(target, channels: tuple[Channel, ...], transfer_fault):
+def _make_reader(target, channels: tuple[Channel, ...], transfer_fault, *, deferred_transfers=True):
     # 每次连接只构建一次读取计划。相同地址和宽度只读一次，输出按原通道顺序还原。
     layouts = tuple(_channel_layout(channel) for channel in channels)
     requests = tuple(dict.fromkeys(request for _, parts, _, _ in layouts for request in parts))
-    blocks = _block_groups(requests)
+    blocks = _block_groups(requests) if deferred_transfers else _contiguous_word_groups(requests)
     covered = {request for block in blocks for request in block}
     deferred = tuple(request for request in requests if request not in covered)
     groups = [(block, True) for block in blocks]
     if deferred:
-        groups.append((deferred, False))
+        if deferred_transfers:
+            groups.append((deferred, False))
+        else:
+            # J-Link 后端的 now=False 不会把分散的请求合成一个传输包。
+            groups.extend(((request,), False) for request in deferred)
 
     def read(_elapsed):
         words: dict[ReadRequest, int | None] = {}
@@ -145,39 +180,67 @@ def _make_reader(target, channels: tuple[Channel, ...], transfer_fault):
     return read
 
 
-def _api():
-    try:
-        from pyocd.core import exceptions
-        from pyocd.core.session import Session
+def _probe_type(backend: str):
+    if backend == "cmsis-dap":
         from pyocd.probe.cmsis_dap_probe import CMSISDAPProbe
-    except ImportError as exc:
-        raise RuntimeError("无法加载 pyOCD。请使用运行本程序的 Python 安装 requirements.txt。") from exc
-    return CMSISDAPProbe, Session, exceptions.TransferFaultError
+
+        return CMSISDAPProbe
+    from .jlink import NativeJLinkProbe
+
+    return NativeJLinkProbe
 
 
-def list_probes() -> list[tuple[str, str]]:
-    probe_type, _, _ = _api()
-    # 仅枚举 CMSIS-DAP，pyOCD 会按固件接口选择 HID 或 Bulk。
-    return [(probe.unique_id, probe.description) for probe in probe_type.get_all_connected_probes()]
+def list_probes() -> tuple[list[ProbeInfo], list[str]]:
+    probes = []
+    errors = []
+    for backend, name in PROBE_NAMES.items():
+        try:
+            # 没有 SEGGER DLL 时 pyOCD 的 J-Link 后端返回空列表。单个后端异常仍保留另一方的结果。
+            probes.extend(ProbeInfo(backend, probe.unique_id, probe.description)
+                          for probe in _probe_type(backend).get_all_connected_probes())
+        except Exception as exc:
+            errors.append(f"{name} 扫描失败 · {str(exc) or type(exc).__name__}")
+    return probes, errors
 
 
 @contextmanager
-def open_reader(uid: str, clock_hz: int, channels: tuple[Channel, ...]):
-    probe_type, session_type, transfer_fault = _api()
-    probe = probe_type.get_probe_with_id(uid)
+def probe_session(selected: ProbeInfo, clock_hz: int):
+    from pyocd.core.session import Session
+
+    probe = _probe_type(selected.backend).get_probe_with_id(selected.uid)
     if probe is None:
+        if selected.backend == "jlink":
+            raise RuntimeError("找不到选中的 J-Link。请确认 USB 连接和 SEGGER J-Link 软件，再重新扫描。")
         raise RuntimeError("选中的探针已断开。请重新扫描并确认 USB 连接。")
-    # 以通用 Cortex-M 接入。关闭自动解锁、默认配置脚本和断开时恢复运行。
+    # 采样与设备详情共用通用 Cortex-M 附加设置，避免加载芯片相关的初始化脚本。
+    # 关闭自动解锁、默认配置脚本和断开时恢复运行。
     # pyOCD 会切换项目目录并单独查找脚本，显式使用当前目录和空设备。
-    session = session_type(probe, target_override="cortex_m", dap_protocol="swd",
-                           frequency=clock_hz, connect_mode="attach", no_config=True,
-                           project_dir=os.getcwd(), user_script=os.devnull,
-                           auto_unlock=False, resume_on_disconnect=False,
-                           options={"cmsis_dap.deferred_transfers": True})
+    options = {"cmsis_dap.deferred_transfers": True}
+    if selected.backend == "jlink":
+        # 目标使用外部供电。禁用 pyOCD 的探针供电控制，使用通用 CoreSight 附加。
+        options = {"jlink.power": False, "jlink.non_interactive": True}
+    session = Session(probe, target_override="cortex_m", dap_protocol="swd",
+                      frequency=clock_hz, connect_mode="attach", no_config=True,
+                      project_dir=os.getcwd(), user_script=os.devnull,
+                      auto_unlock=False, resume_on_disconnect=False, options=options)
     try:
-        session.open()
-        yield _make_reader(session.target, channels, transfer_fault)
+        yield session
     finally:
-        # USB 拔出后关闭也可能失败，保留引发本次停止的原始异常。
+        # USB 拔出后关闭也可能失败，保留调用方遇到的原始异常。
         with suppress(Exception):
             session.close()
+        # J-Link 已打开 DLL 但初始化中途失败时，Session 可能还未登记本次打开。
+        if selected.backend == "jlink":
+            with suppress(Exception):
+                if probe.is_open:
+                    probe.close()
+
+
+@contextmanager
+def open_reader(selected: ProbeInfo, clock_hz: int, channels: tuple[Channel, ...]):
+    with probe_session(selected, clock_hz) as session:
+        from pyocd.core.exceptions import TransferFaultError
+
+        session.open()
+        yield _make_reader(session.target, channels, TransferFaultError,
+                           deferred_transfers=selected.backend == "cmsis-dap")

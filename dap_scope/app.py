@@ -3,13 +3,15 @@ import queue
 import sys
 import threading
 import time
+from math import isfinite
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, font as tk_font, messagebox, ttk
 
 from .acquisition import FORMATS, MAX_CHANNELS, Capture, Channel
+from .device_details import DeviceDetails, read_device_details
 from .firmware import load_symbols
-from .probe import list_probes
+from .probe import ProbeInfo, list_probes
 from .sampling_process import SamplingProcess
 from .settings import CHANNEL_SETTINGS, load_settings, save_settings
 from .timeline import BORDER, COLORS, INK, MUTED, TIMEBASE_US, Timeline, display_value, short_time, timebase_label
@@ -21,6 +23,8 @@ NAVY = "#10263C"
 TEAL = "#00776C"
 FRAME_PERIOD_NS = round(1_000_000_000 / 60)  # 所有采样模式共用 60 fps 绘制节拍。
 MAX_SAMPLE_RATE_HZ = 5000  # 定速档位和手输频率的上限。
+SWD_CLOCK_MIN_MHZ, SWD_CLOCK_MAX_MHZ = 0.05, 20  # 采样和设备详情共用的 SWD 请求范围。
+SWD_CLOCK_RANGE_TEXT = f"{SWD_CLOCK_MIN_MHZ:g}–{SWD_CLOCK_MAX_MHZ:g} MHz"
 MAX_RATE_OPTION = "最大速率"
 SAMPLE_ROWS = 6  # 表格始终只创建可见行，纵向滑块映射到完整缓冲。
 CHART_HELP = "Ctrl+滚轮 缩放时间  ·  Shift+滚轮 缩放数值  ·  拖动平移"
@@ -39,7 +43,7 @@ def label(parent, text="", size=10, color=INK, *, bold=False, **kwargs):
 class App:
     def __init__(self, root, settings_path=CHANNEL_SETTINGS):
         self.root = root
-        root.title("DAP Scope · DAP-Link 变量采样")
+        root.title("DAP Scope · SWD 变量采样")
         root.geometry("1220x820")
         root.minsize(1020, 725)
         root.configure(bg=PAGE)
@@ -61,11 +65,15 @@ class App:
             self.channels, self.firmware_path = [], None
             self.settings_error = str(exc)
         self._firmware_cache = None
-        self.probes: list[tuple[str, str]] = []
+        self.probes: list[ProbeInfo] = []  # 同一列表保留各探针的后端与序列号。
         self.capture: Capture | None = None
         self.sampling: SamplingProcess | None = None
         self.messages = queue.SimpleQueue()
         self.scanning = False
+        # 详情与采样都需独占探针。采样统计关联发起该次采集的探针及 SWD 设定。
+        self.reading_device = False
+        self.device_info: DeviceDetails | None = None
+        self._sampling_link = self._capture_link = None
         self.closing = False
         self._poll_timer = self._sample_timer = self._frame_timer = None
         self._frame_deadline_ns = 0
@@ -105,6 +113,19 @@ class App:
         style.configure("Treeview.Heading", font=(FONT, 9, "bold"), padding=(5, 5),
                         foreground=INK, background="#EBF2F7")
         style.map("Treeview", background=[("selected", "#DCEFEA")], foreground=[("selected", INK)])
+        # 标题栏用按钮外观呈现单选页签，并保留键盘焦点和选中状态。
+        style.layout("Header.TRadiobutton", style.layout("TButton"))
+        style.configure("Header.TRadiobutton", font=(FONT, 10, "bold"), padding=(14, 6),
+                        background=NAVY, foreground="#C1D9E7", bordercolor=NAVY,
+                        focuscolor="#A6E8D9", relief="flat")
+        style.map("Header.TRadiobutton", background=[("selected", "#234158"), ("active", "#1B364D")],
+                  foreground=[("selected", "#A6E8D9"), ("active", "white")],
+                  bordercolor=[("selected", "#3A6575")])
+        # 详情开关和白底工具栏共用配色。
+        style.configure("Device.TCheckbutton", background="white", foreground=INK, font=(FONT, 9))
+        style.map("Device.TCheckbutton", background=[("active", "white")])
+        # 默认页恢复第一版字段后用 20 像素行高，在最小窗口也能完整显示。
+        style.configure("DeviceOverview.Treeview", rowheight=20)
         # 通道、时间线、样本表与固件选择器共用原时间线的细滚动条样式。
         for direction in ("Horizontal", "Vertical"):
             name = f"{direction}.TScrollbar"
@@ -117,8 +138,15 @@ class App:
         banner = tk.Frame(self.root, bg=NAVY)
         banner.pack(fill="x")
         label(banner, "DAP Scope", 22, "white", bold=True).pack(side="left", padx=(22, 13), pady=10)
-        label(banner, "DAP-Link 变量采样", 10, "#C1D9E7").pack(side="left", pady=(6, 0))
+        label(banner, "SWD 变量采样", 10, "#C1D9E7").pack(side="left", pady=(6, 0))
         label(banner, color="#A6E8D9", bold=True, textvariable=self.status).pack(side="right", padx=23)
+        # 页签放在标题与状态之间，完全使用现有标题栏高度。
+        navigation = tk.Frame(banner, bg=NAVY)
+        navigation.pack(side="left", padx=(22, 0))
+        self._page = tk.StringVar(value="scope")
+        for value, title in (("scope", "变量采样"), ("device", "设备详情")):
+            ttk.Radiobutton(navigation, text=title, value=value, variable=self._page,
+                            style="Header.TRadiobutton", command=self._switch_page).pack(side="left", padx=(0, 4))
 
         outer = tk.Frame(self.root, bg=PAGE)
         outer.pack(fill="both", expand=True, padx=15, pady=(13, 8))
@@ -127,14 +155,35 @@ class App:
         sidebar = tk.Frame(outer, bg=PAGE, width=267)
         sidebar.grid(row=0, column=0, sticky="ns", padx=(0, 12))
         sidebar.pack_propagate(False)
-        workspace = tk.Frame(outer, bg=PAGE)
-        workspace.grid(row=0, column=1, sticky="nsew")
+        # 两页共用原工作区单元格，隐藏页不参与布局，已有波形和样本也不必重建。
+        self.scope_page = tk.Frame(outer, bg=PAGE)
+        self.scope_page.grid(row=0, column=1, sticky="nsew")
+        self.device_tab = tk.Frame(outer, bg=PAGE)
         self._connection(sidebar)
         self._channels(sidebar)
-        self._charts(workspace)
+        self._charts(self.scope_page)
+        self._device_layout()
+        for shortcut in ("<Control-Tab>", "<Control-Shift-Tab>"):
+            self.root.bind(shortcut, self._cycle_page)
         footer = tk.Frame(self.root, bg=PAGE)
         footer.pack(fill="x", padx=18, pady=(0, 8))
         label(footer, color=MUTED, textvariable=self.detail, anchor="w").pack(fill="x")
+
+    def _switch_page(self):
+        if self._page.get() == "device":
+            self.scope_page.grid_remove()
+            self.device_tab.grid(row=0, column=1, sticky="nsew")
+            self._refresh_device_tab()
+        else:
+            self.device_tab.grid_remove()
+            self.scope_page.grid()
+            self._request_frame()
+
+    def _cycle_page(self, _event):
+        # 两页切换只有一个相邻页，正向与反向快捷键效果相同。
+        self._page.set("device" if self._page.get() == "scope" else "scope")
+        self._switch_page()
+        return "break"
 
     def _connection(self, sidebar):
         card = panel(sidebar)
@@ -144,13 +193,12 @@ class App:
         content.columnconfigure(0, weight=1)
         content.columnconfigure(1, weight=1)
         label(content, "采样设置", 12, bold=True).grid(row=0, column=0, sticky="w", pady=(0, 7))
-        label(content, "CMSIS-DAP / SWD", 9, MUTED).grid(row=0, column=1, sticky="e", pady=(0, 7))
         label(content, "探针", 9, MUTED).grid(row=3, column=0, sticky="w")
         probe_row = tk.Frame(content, bg="white")
         probe_row.grid(row=4, columnspan=2, sticky="ew", pady=(3, 8))
         self.probe_combo = ttk.Combobox(probe_row, textvariable=self.probe_choice, width=12, font=(FONT, 9))
         self.probe_combo.pack(side="left", fill="x", expand=True)
-        self.probe_combo.bind("<<ComboboxSelected>>", lambda _event: self._sync_controls())
+        self.probe_combo.bind("<<ComboboxSelected>>", self._probe_selected)
         self.scan_button = ttk.Button(probe_row, text="扫描", command=self.scan)
         self.scan_button.pack(side="left", padx=(6, 0))
         label(content, "采样频率 (Hz)", 9, MUTED).grid(row=5, column=0, sticky="w")
@@ -268,9 +316,158 @@ class App:
         self.table.bind("<<TreeviewSelect>>", self._table_selected)
         self._table_columns(())
 
+    def _device_layout(self):
+        header = panel(self.device_tab)
+        header.pack(fill="x", pady=(0, 10))
+        actions = tk.Frame(header, bg="white")
+        actions.pack(fill="x", padx=12, pady=(8, 3))
+        label(actions, "探针与目标", 13, bold=True).pack(side="left")
+        self.device_button = ttk.Button(actions, text="读取详情", command=self._read_device)
+        self.device_button.pack(side="right")
+        # 默认摘要与详细内容使用同一份硬件快照，切换开关时不重新连接。
+        self.device_detailed = tk.BooleanVar(value=False)
+        ttk.Checkbutton(actions, text="详细信息", variable=self.device_detailed,
+                        style="Device.TCheckbutton",
+                        command=self._toggle_device_details).pack(side="right", padx=(0, 12))
+        self.device_options = tk.Frame(header, bg="white")
+        # HSE 是板级输入，留空时保留时钟来源与倍数，由用户提供频率后再计算。
+        label(self.device_options, "HSE (MHz，可选)", 9, MUTED).pack(side="left")
+        self.device_hse = ttk.Entry(self.device_options, width=8)
+        self.device_hse.pack(side="left", padx=5)
+        self.device_feedback = label(header, size=9, color=MUTED, anchor="w", justify="left")
+        self.device_feedback.pack(fill="x", padx=12, pady=(0, 6))
+        self.device_feedback.bind("<Configure>", lambda event: self.device_feedback.configure(wraplength=event.width))
+        self.device_metrics = label(header, size=9, anchor="w", justify="left")
+        self.device_metrics.pack(fill="x", padx=12, pady=(0, 10))
+
+        # 属性表支持横向滚动以保留完整的芯片型号、序列号和 UID。
+        card = panel(self.device_tab)
+        card.pack(fill="both", expand=True)
+        card.rowconfigure(0, weight=1)
+        card.columnconfigure(0, weight=1)
+        self.device_table = ttk.Treeview(card, columns=("value",), selectmode="browse",
+                                         style="DeviceOverview.Treeview")
+        self.device_table.heading("#0", text="属性")
+        self.device_table.heading("value", text="设备报告与规格")
+        self.device_table.column("#0", width=170, minwidth=140, stretch=False)
+        self.device_table.column("value", width=430, minwidth=380)
+        self.device_table.tag_configure("section", background="#EBF2F7", foreground=NAVY, font=(FONT, 9, "bold"))
+        self.device_vertical = ttk.Scrollbar(card, orient="vertical", command=self.device_table.yview)
+        self.device_horizontal = ttk.Scrollbar(card, orient="horizontal", command=self.device_table.xview)
+        self.device_table.configure(yscrollcommand=self.device_vertical.set, xscrollcommand=self.device_horizontal.set)
+        self.device_table.grid(row=0, column=0, sticky="nsew")
+        self._show_device_details()
+
+    def _toggle_device_details(self):
+        # 详细页沿用原表格行高，展开滚动条及 HSE 换算设置。
+        if self.device_detailed.get():
+            self.device_table.configure(style="Treeview")
+            self.device_options.pack(fill="x", padx=12, pady=(0, 6), before=self.device_feedback)
+            self.device_vertical.grid(row=0, column=1, sticky="ns")
+            self.device_horizontal.grid(row=1, column=0, sticky="ew")
+        else:
+            self.device_table.configure(style="DeviceOverview.Treeview")
+            self.device_options.pack_forget()
+            self.device_vertical.grid_remove()
+            self.device_horizontal.grid_remove()
+        self._show_device_details()
+        self._sync_controls()
+        self._refresh_device_metrics()
+
+    def _selected_probe(self) -> ProbeInfo | None:
+        index = self.probe_combo.current()
+        return self.probes[index] if 0 <= index < len(self.probes) else None
+
+    def _probe_selected(self, _event=None):
+        # 探针切换或重新扫描后清掉旧结果，避免将前一个目标的信息显示给新连接。
+        self.device_info = None
+        self._show_device_details()
+        self._sync_controls()
+        self._refresh_device_tab()
+
+    def _refresh_device_tab(self):
+        if self._page.get() == "device":
+            self._refresh_device_metrics()
+            if self.device_info is None:
+                self._read_device(automatic=True)
+
+    def _read_device(self, *, automatic=False):
+        selected = self._selected_probe()
+        if not selected or self.reading_device or self.scanning or self.sampling is not None or self.closing:
+            return
+        try:
+            clock_hz = self._swd_clock_hz()
+        except ValueError:
+            if not automatic:
+                self.device_feedback.configure(text=f"请输入 {SWD_CLOCK_RANGE_TEXT} 范围内的 SWD 时钟。")
+            return
+        hse_text = self.device_hse.get().strip()
+        try:
+            hse_mhz = float(hse_text) if hse_text else None
+            if hse_mhz is not None and (not isfinite(hse_mhz) or hse_mhz <= 0):
+                raise ValueError
+        except ValueError:
+            self.device_feedback.configure(text="HSE 请输入大于 0 的 MHz 数值，未知时可留空。")
+            return
+        self.reading_device = True
+        self.device_info = None
+        self._show_device_details()
+        self._sync_controls()
+
+        def read():
+            self.messages.put(("device_details", read_device_details(selected, clock_hz, hse_mhz)))
+
+        # USB 与 SWD 读取在后台执行，Tk 控件只在主线程更新。
+        try:
+            threading.Thread(target=read, name="DAP Scope 设备详情").start()
+        except RuntimeError as exc:
+            self.messages.put(("device_details", DeviceDetails(
+                (("设备", selected.description), ("序列号 / ID", selected.uid)), error=str(exc))))
+
+    def _show_device_details(self):
+        info = self.device_info
+        selected = self._selected_probe()
+        if info is None:
+            info = DeviceDetails((("设备", selected.description), ("序列号 / ID", selected.uid)) if selected else ())
+        # 只创建有数据的区块，连接失败时仍可显示已读到的 USB 探针资料。
+        target, probe = info.display_rows(detailed=self.device_detailed.get())
+        self.device_table.delete(*self.device_table.get_children())
+        for title, rows in (("目标芯片", target), ("调试器", probe)):
+            if not rows:
+                continue
+            section = self.device_table.insert("", "end", text=title, open=True, tags=("section",))
+            for name, value in rows:
+                self.device_table.insert(section, "end", text=name, values=(value,))
+        self.device_table.yview_moveto(0)
+        self.device_table.xview_moveto(0)
+
+    def _refresh_device_metrics(self):
+        selected = self._selected_probe()
+        if not selected or self._capture_link is None or self._capture_link[0] != selected.key:
+            self.device_metrics.configure(text="采样性能 · 当前探针暂无采样记录")
+            return
+        # 使用已有样本统计与最新一轮耗时，查看详情不产生额外的 SWD 传输。
+        capture = self.capture
+        stats = capture.stats()
+        clock_mhz = self._capture_link[1] / 1_000_000
+        # 本次采集确认连接时会复用同一设置元组，连接期间仍显示最近一次成功的记录。
+        phase = "本次采样" if self._capture_link is self._sampling_link else "上次采样"
+        rate = f"{capture.rate_hz:,} Hz" if capture.rate_hz is not None else MAX_RATE_OPTION
+        rows = capture.page(1)[3]
+        latest = f"{rows[0].read_us:,} µs" if rows else "—"
+        measured = f"{stats.hz:,.1f} Hz" if stats.count >= 2 else "—"
+        if not self.device_detailed.get():
+            # 摘要只保留实际速率与最近一轮读耗时，完整统计随详细信息展开。
+            self.device_metrics.configure(text=f"{phase} · {measured}  ·  最近一轮 {latest}")
+            return
+        missed = "估算漏点" if capture.rate_hz is None else "漏点"
+        self.device_metrics.configure(
+            text=f"{phase} · SWD 设定 {clock_mhz:g} MHz  ·  目标 {rate}  ·  实际 {measured}\n"
+                 f"{stats.count:,} 行  ·  最近一轮 {latest}  ·  {missed} {stats.missed:,}  ·  读失败 {stats.read_errors:,}")
+
     def _sync_controls(self):
         busy = self.sampling is not None
-        idle = not busy and not self.scanning and not self.closing
+        idle = not busy and not self.scanning and not self.reading_device and not self.closing
         editable = not busy and not self.closing
         self.probe_combo.configure(state="readonly" if idle else "disabled")
         self.scan_button.configure(state="normal" if idle else "disabled")
@@ -279,6 +476,30 @@ class App:
         self.start_button.configure(state="normal" if idle and self.channels and
                                     self.probe_combo.current() >= 0 else "disabled")
         self.stop_button.configure(state="normal" if busy and not self.sampling.stopping else "disabled")
+        selected = self._selected_probe()
+        self.device_button.configure(text="重新读取" if self.device_info else "读取详情",
+                                     state="normal" if idle and selected else "disabled")
+        # 读取期间固定本次时钟输入，结果仍显示所使用的 HSE 频率。
+        self.device_hse.configure(state="normal" if idle else "disabled")
+        if self.reading_device:
+            feedback = "正在读取调试器和 SWD 目标…"
+        elif self.scanning:
+            feedback = "正在扫描 USB 调试器…"
+        elif busy:
+            feedback = "采样会话正在使用探针。停止采样后可重新读取。"
+        elif self.device_info:
+            feedback = self.device_info.error
+            if feedback and not self.device_detailed.get():
+                feedback = feedback.partition(" · ")[0] + "。展开「详细信息」查看原因。"
+            if not feedback:
+                feedback = "已完成读取。"
+        elif selected:
+            feedback = "点击「读取详情」查询所选调试器及目标。"
+        elif self.probes:
+            feedback = "请从列表中选择调试器。"
+        else:
+            feedback = "未发现 USB 调试器。连接探针后点击「扫描」。"
+        self.device_feedback.configure(text=feedback)
         channels = tuple(self.channels)
         # 开始、连接成功、停止都会切换控件状态，只在通道列表内容变动时重建行。
         if channels != self._shown_channels:
@@ -312,18 +533,18 @@ class App:
 
     def scan(self):
         # 程序启动后立即枚举真实探针，插拔后可手动重新扫描。
-        if self.scanning or self.sampling is not None or self.closing:
+        if self.scanning or self.reading_device or self.sampling is not None or self.closing:
             return
         self.scanning = True
         self.status.set("正在扫描")
-        self.detail.set("正在枚举 USB CMSIS-DAP 探针。")
+        self.detail.set("正在扫描 USB 探针。")
         self._sync_controls()
 
         def scan_task():
             try:
                 self.messages.put(("probes", list_probes()))
             except Exception as exc:
-                self.messages.put(("scan_error", str(exc)))
+                self.messages.put(("scan_error", str(exc) or type(exc).__name__))
 
         threading.Thread(target=scan_task, daemon=True).start()
 
@@ -533,8 +754,15 @@ class App:
         populate()
         entry.focus_set()
 
+    def _swd_clock_hz(self) -> int:
+        # 详情与采样使用同一输入范围，pyOCD 接收由 MHz 换算出的整数 Hz。
+        clock_mhz = float(self.clock.get())
+        if not SWD_CLOCK_MIN_MHZ <= clock_mhz <= SWD_CLOCK_MAX_MHZ:
+            raise ValueError
+        return round(clock_mhz * 1_000_000)
+
     def start(self):
-        if self.sampling is not None or self.scanning or self.closing:
+        if self.sampling is not None or self.scanning or self.reading_device or self.closing:
             return
         try:
             rate_text = self.rate.get().strip()
@@ -542,32 +770,28 @@ class App:
             rate = None if rate_text == MAX_RATE_OPTION else int(rate_text)
             if rate is not None and not 1 <= rate <= MAX_SAMPLE_RATE_HZ:
                 raise ValueError
-            clock_mhz = float(self.clock.get())
-            if not 0.05 <= clock_mhz <= 10:
-                raise ValueError
-            # pyOCD 的 frequency 接收整数 Hz，界面可输入小数 MHz。
-            clock_hz = round(clock_mhz * 1_000_000)
+            clock_hz = self._swd_clock_hz()
         except ValueError:
             messagebox.showerror("采样设置",
                                  f"请输入 1–{MAX_SAMPLE_RATE_HZ} Hz 或选择「{MAX_RATE_OPTION}」。"
-                                 "SWD 时钟为 0.05–10 MHz。",
+                                 f"SWD 时钟为 {SWD_CLOCK_RANGE_TEXT}。",
                                  parent=self.root)
             return
-        index = self.probe_combo.current()
-        if not self.channels or not 0 <= index < len(self.probes):
+        selected = self._selected_probe()
+        if not self.channels or not selected:
             return
         channels = tuple(self.channels)
-        capture = Capture(channels, rate, "cmsis-dap")
-        uid = self.probes[index][0]
-        # 每次采样启动独立进程，界面只持有本次采集的快照和停止句柄。
+        # 采集来源写入 CSV，后端与序列号共同关联本次采集和设备详情。
+        capture = Capture(channels, rate, selected.backend)
         try:
-            sampler = SamplingProcess(uid, clock_hz, capture, self.messages)
+            sampler = SamplingProcess(selected, clock_hz, capture, self.messages)
             sampler.start()
         except Exception as exc:
             self.status.set("采样异常")
             self.detail.set(f"启动采样进程失败 · {str(exc) or type(exc).__name__}")
             return
         self.sampling = sampler
+        self._sampling_link = (selected.key, clock_hz)
         self.status.set("正在连接")
         self.detail.set("正在通过 SWD 附加到目标。")
         self._sync_controls()
@@ -581,6 +805,10 @@ class App:
 
     def close(self):
         self.closing = True
+        if self.reading_device:
+            # 详情线程在关闭 SWD／USB 后才会送回结果，等待现有轮询完成关闭。
+            self._sync_controls()
+            return
         if self.sampling is None:
             if self._frame_pending:
                 # 时钟线程可能正在向 Tk 投递事件，等本次投递结束后再销毁窗口。
@@ -606,18 +834,38 @@ class App:
                 break
             if event in ("probes", "scan_error"):
                 self.scanning = False
-                previous = self.probe_choice.get()
-                self.probes = data if event == "probes" else []
-                options = [f"{name} · {uid}" for uid, name in self.probes]
+                previous = self._selected_probe()
+                self.probes, errors = data if event == "probes" else ([], [data])
+                options = [f"{probe.backend_name} · {probe.description} · {probe.uid}" for probe in self.probes]
                 self.probe_combo.configure(values=options)
-                self.probe_choice.set(previous if previous in options else next(iter(options), ""))
-                self.status.set("扫描失败" if event == "scan_error" else "就绪")
-                self.detail.set(f"扫描失败 · {data}" if event == "scan_error" else
-                                f"发现 {len(options)} 个探针。" if options else "未发现 CMSIS-DAP 探针。")
+                # 单个探针自动选中。多个探针时按后端和序列号恢复原选择。
+                index = next((i for i, probe in enumerate(self.probes) if previous and probe.key == previous.key), -1)
+                if len(options) == 1:
+                    index = 0
+                if index >= 0:
+                    self.probe_combo.current(index)
+                else:
+                    self.probe_choice.set("")
+                if options:
+                    summary = f"发现 {len(options)} 个探针。" if index >= 0 else f"发现 {len(options)} 个探针，请选择。"
+                else:
+                    summary = "未发现 USB 探针。原生 J-Link 需要安装 SEGGER J-Link 软件。"
+                self.status.set(("扫描部分失败" if options else "扫描失败") if errors else "就绪")
+                self.detail.set("  ".join((summary, *errors)))
                 if self.settings_error:
                     self.detail.set(f"{self.detail.get()}  未恢复通道配置 · {self.settings_error}")
+                self._probe_selected()
+            elif event == "device_details":
+                self.reading_device = False
+                if self.closing:
+                    self.close()
+                    return
+                self.device_info = data
+                self._show_device_details()
             elif event == "capture":
                 self.capture = data
+                # 子进程确认连接后再把实际采样记录关联到本次探针与时钟。
+                self._capture_link = self._sampling_link
                 self.timeline.set_capture(data)
                 self._table_columns(data.channels)
                 if not self.sampling.stopping:
@@ -628,11 +876,13 @@ class App:
                 self._end_frame_timer_resolution()
                 # 接收线程已处理末批并回收子进程，才允许再次启动或关闭窗口。
                 self.sampling = None
+                self._sampling_link = None
                 if self.closing:
                     self.close()
                     return
                 self.status.set("采样异常" if data else "已停止")
                 self.detail.set(f"采样异常 · {data}" if data else "采样已停止，可查看或导出已保留样本。")
+                self._refresh_device_tab()
             self._sync_controls()
             self._refresh_samples()
             self._request_frame()
@@ -761,6 +1011,8 @@ class App:
     def _sample_tick(self):
         self._sample_timer = None
         self._refresh_samples()
+        if self._page.get() == "device":
+            self._refresh_device_metrics()
         if self.sampling is not None:
             # 低频更新历史边界，也在时钟投递失败后恢复 Tk 定时绘制。
             self._request_frame()
