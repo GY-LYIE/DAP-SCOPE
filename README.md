@@ -1,6 +1,6 @@
 # DAP Scope
 
-Updated 2026-11-30
+Updated 2026-12-15
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -9,7 +9,7 @@ Updated 2026-11-30
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D4?style=flat-square)
 ![pyOCD 0.46.1](https://img.shields.io/badge/pyOCD-0.46.1-10263C?style=flat-square)
 
-DAP Scope is a Windows desktop application for observing Cortex-M memory variables through a CMSIS-DAP or native SEGGER J-Link probe. It samples variables over SWD with pyOCD and displays them on a shared, zoomable timeline, a synchronized sample table, and CSV export.
+DAP Scope is a Windows desktop application for observing Cortex-M memory variables through a CMSIS-DAP or native SEGGER J-Link probe. It samples variables over SWD with pyOCD and displays them on a shared, zoomable timeline, a synchronized sample table, and CSV saves. Saved or external CSV files can be redrawn on the Curve Redraw tab.
 
 ![DAP Scope screenshot](docs/images/dap-scope.png)
 
@@ -25,11 +25,12 @@ The UI is built with Tkinter. All channels share one time axis and one value axi
 - Data types: `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `f32`.
 - SWD clock request configurable from **0.05 MHz to 20 MHz** (default 10 MHz, decimal MHz supported).
 - The Device Details tab shows probe information, target identification, CPU features, and measured sampling performance. Hardware IDs identify STM32G4 model families. [Device Details](docs/项目文档.md#设备详情)
+- The Curve Redraw tab lists saved CSVs from `captures/`, lets you switch between them or import a CSV from anywhere, and redraws curves with the cursor, zoom controls, and synchronized sample table. [Curve Redraw](docs/项目文档.md#曲线重绘)
 - Add variables from a matching ELF/AXF file and reuse that file on subsequent launches.
 - Deduplicated read requests and block reads. CMSIS-DAP also batches scattered reads.
 - Shared timeline with per-division time base, wheel zoom/pan, follow-latest, and fit-all.
 - Bidirectional navigation between the waveform and the sample table.
-- CSV export (UTF-8 with BOM) of all retained samples.
+- **Save** writes retained samples to `captures/` with a timestamp name; **Save As** lets you choose a path (CSV, UTF-8 with BOM).
 - Channel configuration persisted to `.dap-scope.json` in the project root.
 
 ## Requirements
@@ -69,13 +70,14 @@ On startup the application shows an empty timeline while it scans for both types
 2. **Select a probe.** The only result is selected automatically. If multiple probes are found, choose one from the list. DAP Scope connects through the backend shown in the list.
 3. **Add channels.** Click **Add Variables** to select variables from an ELF/AXF file matching the target firmware. Up to 10 channels are supported.
 4. **Configure sampling.** Enter a fixed rate of 1–5000 Hz, select a preset, or choose **Maximum Rate** (`最大速率`). Set the SWD clock (0.05–20 MHz, default 10 MHz), then click **Start**. The statistics above the sample table show the observed rate.
-5. **Inspect and export.** Hover over the solid, color-coded waveforms to see the nearest sample time and channel values. Click to pin the cursor, or select a row to move it. While pinned, hovering displays the signed time difference between the hovered sample and the pinned sample. Use the wheel or the vertical scrollbar to browse retained samples. After stopping, you can keep browsing and export to CSV. Starting a new capture replaces the previous record.
+5. **Inspect and save.** Hover over the solid, color-coded waveforms to see the nearest sample time and channel values. Click to pin the cursor, or select a row to move it. While pinned, hovering displays the signed time difference between the hovered sample and the pinned sample. Use the wheel or the vertical scrollbar to browse retained samples. After stopping, you can keep browsing and save CSV: **Save** writes a timestamped file to `captures/`, and **Save As** lets you choose a path. Starting a new capture replaces the previous record.
+6. **Redraw historical data.** Switch to the **Curve Redraw** tab and pick a CSV from the History Data list on the left, or click **Import CSV…** to load a file from another location.
 
 Channel settings and the selected firmware file are saved in `.dap-scope.json`. **Add Variables** reopens the saved file, and **Change Firmware** opens the file chooser.
 
 ## Timeline Controls
 
-The time base dropdown (`Time / Div`) sets the duration between major ticks. With `5 ms / Div`, major ticks are 5 ms apart (for example `+855 ms`, `+860 ms`) and minor ticks are 1 ms. Units switch automatically between seconds, milliseconds, and microseconds. The initial setting is `100 ms / Div`.
+The time base dropdown (`Time / Div`) sets the duration between major ticks. With `5 ms / Div`, major ticks are 5 ms apart (for example `+855 ms`, `+860 ms`) and minor ticks are 1 ms. Units switch automatically between seconds, milliseconds, and microseconds. The sampling page starts at `100 ms / Div`; the Curve Redraw tab opens files at `50 ms / Div`.
 
 | Action | Effect |
 | --- | --- |
@@ -85,9 +87,9 @@ The time base dropdown (`Time / Div`) sets the duration between major ticks. Wit
 | Right slider | Pan the value window. |
 | Follow latest | Keep the time window on the newest samples. |
 | Fit Time Axis | Show the full time range of retained samples. |
-| Fit Value Axis | Restore automatic value scaling for the current time window. |
+| Fit Value Axis | Clear the accumulated automatic range and refit the value axis to the current view. |
 
-All channels are overlaid on one plot. Waveforms and legend swatches use solid lines in distinct colors. The value axis auto-fits valid raw values in the visible time range; after manual zoom or pan, the selected value range is kept. When channel ranges differ greatly, small curves may appear compressed. Select a sample to read every channel's value in the sample table.
+All channels are overlaid on one plot. Waveforms and legend swatches use solid lines in distinct colors; waveform lines are 1 px wide and cursor value badges have a 2 px border. The automatic value axis only expands: it grows when a sample's minimum or maximum exceeds the current range and never shrinks when older peaks scroll out. Click **Fit Value Axis** to refit to the current view. After manual zoom or pan, the selected value range is kept. When channel ranges differ greatly, small curves may appear compressed. Select a sample to read every channel's value in the sample table.
 
 ### Adding Variables from ELF/AXF
 
@@ -99,9 +101,18 @@ The firmware variable list groups variables by struct and union and is collapsed
 
 Supported today: scalars and byte-addressable members at fixed addresses. Stack variables, register variables, pointer dereferences, array indexing, and bitfields are outside automatic import. Unaligned 32-bit SRAM members can be decoded from two aligned words. Other unaligned members use exact byte-range reads. A running target may update a value between partial reads. Prefer SRAM addresses that can be accessed in the background; reading peripheral registers may change peripheral state.
 
+## Curve Redraw
+
+The Curve Redraw tab sits between Sampling and Device Details. On this page the sampling settings and channels sidebar is hidden and replaced by the History Data list:
+
+- The list shows CSV files in `captures/`; click one to load and redraw it. Files saved elsewhere with Save As or imported during the session are also listed.
+- **Import CSV…** loads a CSV from any location. The app's exported format is supported, as are external CSVs containing a `time_us` column and numeric columns.
+- The timeline is above the sample table on the right, with hover/pinned cursor, two-way table navigation, zoom/pan, Follow Latest, Fit Value Axis, and Fit Time Axis.
+- Files open at `50 ms / Div` starting from the first sample; the timeline retains every sample in the file.
+
 ## CSV Output
 
-CSV files are UTF-8 with BOM and contain the samples still held in the buffer at export time.
+CSV files are UTF-8 with BOM and contain the samples still held in the buffer at save time. **Save** writes `dap-scope-YYYYMMDD-HHMMSS.csv` into `captures/` (adding a suffix on same-second collisions, never overwriting); **Save As** lets you choose a path.
 
 | Column | Meaning |
 | --- | --- |
@@ -130,14 +141,14 @@ An empty cell means that channel's read failed for that row.
 | Path | Purpose |
 | --- | --- |
 | `dap_scope/__main__.py` | Entry point with Windows `freeze_support()` handling. |
-| `dap_scope/app.py` | Tk UI, 60 fps drawing schedule, controls, sample table, CSV export. |
+| `dap_scope/app.py` | Tk UI, 60 fps drawing schedule, controls, sample table, CSV save and Curve Redraw tab. |
 | `dap_scope/probe.py` | Exclusive SWD session, read planning, block/batched reads, fault fallback. |
 | `dap_scope/sampling_process.py` | Sampling subprocess, batch transport, lifecycle and shutdown. |
-| `dap_scope/acquisition.py` | Monotonic-clock scheduling, timestamps, ring buffer, statistics. |
+| `dap_scope/acquisition.py` | Monotonic-clock scheduling, timestamps, ring buffer, statistics, CSV read/write. |
 | `dap_scope/timeline.py` | Shared axes, cursor, zoom/pan, drawing. |
 | `dap_scope/waveform.py` | Time-bucket downsampling and incremental waveform updates. |
 | `dap_scope/firmware.py` | ELF/AXF DWARF parsing for fixed addresses, member offsets, grouping, and types. |
-| `dap_scope/settings.py` | Load/save `.dap-scope.json` channel configuration. |
+| `dap_scope/settings.py` | Load/save `.dap-scope.json` channel configuration and provide the default `captures/` directory. |
 | `docs/` | Chinese design, measurement, and verification notes. |
 
 ## Performance

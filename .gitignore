@@ -3,3 +3,4 @@ __pycache__/
 .dap-scope.json
 build/
 dist/
+captures/

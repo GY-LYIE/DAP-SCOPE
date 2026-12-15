@@ -1,5 +1,7 @@
+import csv
 import ctypes
 import queue
+from datetime import datetime
 import sys
 import threading
 import time
@@ -8,12 +10,12 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, font as tk_font, messagebox, ttk
 
-from .acquisition import FORMATS, MAX_CHANNELS, Capture, Channel
+from .acquisition import FORMATS, MAX_CHANNELS, Capture, Channel, load_csv
 from .device_details import DeviceDetails, read_device_details
 from .firmware import load_symbols
 from .probe import ProbeInfo, list_probes
 from .sampling_process import SamplingProcess
-from .settings import CHANNEL_SETTINGS, load_settings, save_settings
+from .settings import CAPTURE_DIR, CHANNEL_SETTINGS, load_settings, save_settings
 from .timeline import BORDER, COLORS, INK, MUTED, TIMEBASE_US, Timeline, display_value, short_time, timebase_label
 
 
@@ -27,6 +29,7 @@ SWD_CLOCK_MIN_MHZ, SWD_CLOCK_MAX_MHZ = 0.05, 20  # 采样和设备详情共用�
 SWD_CLOCK_RANGE_TEXT = f"{SWD_CLOCK_MIN_MHZ:g}–{SWD_CLOCK_MAX_MHZ:g} MHz"
 MAX_RATE_OPTION = "最大速率"
 SAMPLE_ROWS = 6  # 表格始终只创建可见行，纵向滑块映射到完整缓冲。
+HISTORY_TIMEBASE_US = 50_000  # 曲线重绘页打开文件时的默认每格时间（50 ms/Div）。
 CHART_HELP = "Ctrl+滚轮 缩放时间  ·  Shift+滚轮 缩放数值  ·  拖动平移"
 CHART_SHORT_HELP = "Ctrl+滚轮 横轴 · Shift+滚轮 纵轴"
 
@@ -67,6 +70,7 @@ class App:
         self._firmware_cache = None
         self.probes: list[ProbeInfo] = []  # 同一列表保留各探针的后端与序列号。
         self.capture: Capture | None = None
+        self._capture_path: Path | None = None
         self.sampling: SamplingProcess | None = None
         self.messages = queue.SimpleQueue()
         self.scanning = False
@@ -85,6 +89,16 @@ class App:
         self._frame_timer_api = None
         self._rendered_cursor = None
         self._shown_channels = None
+        # CSV 回放页独立保存当前文件、文件列表与样本表状态。
+        self.history_capture: Capture | None = None
+        self._history_loaded_path: Path | None = None
+        self._history_files: list[Path] = []
+        self._extra_csvs: list[Path] = []
+        self._history_table_rows = {}
+        self._history_table_key = None
+        self._history_sample_start = None
+        self._history_sample_view = (0, 0, 0)
+        self._rendered_history_cursor = None
         self._edit_buttons = []
         self._layout()
         self.scan()
@@ -144,7 +158,7 @@ class App:
         navigation = tk.Frame(banner, bg=NAVY)
         navigation.pack(side="left", padx=(22, 0))
         self._page = tk.StringVar(value="scope")
-        for value, title in (("scope", "变量采样"), ("device", "设备详情")):
+        for value, title in (("scope", "变量采样"), ("history", "曲线重绘"), ("device", "设备详情")):
             ttk.Radiobutton(navigation, text=title, value=value, variable=self._page,
                             style="Header.TRadiobutton", command=self._switch_page).pack(side="left", padx=(0, 4))
 
@@ -152,16 +166,18 @@ class App:
         outer.pack(fill="both", expand=True, padx=15, pady=(13, 8))
         outer.columnconfigure(1, weight=1)
         outer.rowconfigure(0, weight=1)
-        sidebar = tk.Frame(outer, bg=PAGE, width=267)
+        sidebar = self.sidebar = tk.Frame(outer, bg=PAGE, width=267)
         sidebar.grid(row=0, column=0, sticky="ns", padx=(0, 12))
         sidebar.pack_propagate(False)
         # 两页共用原工作区单元格，隐藏页不参与布局，已有波形和样本也不必重建。
         self.scope_page = tk.Frame(outer, bg=PAGE)
         self.scope_page.grid(row=0, column=1, sticky="nsew")
+        self.history_tab = tk.Frame(outer, bg=PAGE)
         self.device_tab = tk.Frame(outer, bg=PAGE)
         self._connection(sidebar)
         self._channels(sidebar)
         self._charts(self.scope_page)
+        self._history_layout()
         self._device_layout()
         for shortcut in ("<Control-Tab>", "<Control-Shift-Tab>"):
             self.root.bind(shortcut, self._cycle_page)
@@ -170,18 +186,27 @@ class App:
         label(footer, color=MUTED, textvariable=self.detail, anchor="w").pack(fill="x")
 
     def _switch_page(self):
-        if self._page.get() == "device":
-            self.scope_page.grid_remove()
-            self.device_tab.grid(row=0, column=1, sticky="nsew")
-            self._refresh_device_tab()
+        page = self._page.get()
+        for name, frame in (("scope", self.scope_page), ("history", self.history_tab), ("device", self.device_tab)):
+            if name == page:
+                frame.grid(row=0, column=1, sticky="nsew")
+            else:
+                frame.grid_remove()
+        # 曲线重绘页用历史数据列表替换采样设置与通道侧栏。
+        if page == "history":
+            self.sidebar.grid_remove()
         else:
-            self.device_tab.grid_remove()
-            self.scope_page.grid()
-            self._request_frame()
+            self.sidebar.grid(row=0, column=0, sticky="ns", padx=(0, 12))
+        if page == "device":
+            self._refresh_device_tab()
+        elif page == "history":
+            self._refresh_history_files()
+        self._request_frame()
 
     def _cycle_page(self, _event):
-        # 两页切换只有一个相邻页，正向与反向快捷键效果相同。
-        self._page.set("device" if self._page.get() == "scope" else "scope")
+        order = ("scope", "history", "device")
+        index = order.index(self._page.get())
+        self._page.set(order[(index + 1) % len(order)])
         self._switch_page()
         return "break"
 
@@ -298,8 +323,10 @@ class App:
         label(header, "样本", 12, bold=True).pack(side="left")
         self.metrics = label(header, size=9, color=MUTED)
         self.metrics.pack(side="left", padx=10)
-        self.export_button = ttk.Button(header, text="导出 CSV", command=self.export)
-        self.export_button.pack(side="right")
+        self.save_as_button = ttk.Button(header, text="另存为", command=self.save_csv_as, state="disabled")
+        self.save_as_button.pack(side="right")
+        self.save_button = ttk.Button(header, text="保存", command=self.save_csv, state="disabled")
+        self.save_button.pack(side="right", padx=(0, 5))
         table_frame = tk.Frame(samples, bg="white")
         table_frame.pack(fill="x", padx=12, pady=(0, 7))
         table_frame.columnconfigure(0, weight=1)
@@ -315,6 +342,92 @@ class App:
             widget.bind("<MouseWheel>", self._wheel_samples)
         self.table.bind("<<TreeviewSelect>>", self._table_selected)
         self._table_columns(())
+
+    def _history_layout(self):
+        self.history_tab.columnconfigure(1, weight=1)
+        self.history_tab.rowconfigure(0, weight=1)
+        sidebar = tk.Frame(self.history_tab, bg=PAGE, width=267)
+        sidebar.grid(row=0, column=0, sticky="ns", padx=(0, 12))
+        sidebar.pack_propagate(False)
+        card = panel(sidebar)
+        card.pack(fill="both", expand=True)
+        content = tk.Frame(card, bg="white")
+        content.pack(fill="both", expand=True, padx=12, pady=11)
+        label(content, "历史数据", 12, bold=True).pack(anchor="w", pady=(0, 8))
+        actions = tk.Frame(content, bg="white")
+        actions.pack(side="bottom", fill="x", pady=(7, 0))
+        ttk.Button(actions, text="导入 CSV…", command=self._import_history_csv).pack(fill="x")
+        list_frame = tk.Frame(content, bg="white")
+        list_frame.pack(fill="both", expand=True)
+        self.history_list = tk.Listbox(list_frame, font=(FONT, 9), activestyle="none",
+                                       relief="flat", highlightthickness=1,
+                                       highlightbackground=BORDER, selectbackground="#DCEFEA",
+                                       selectforeground=INK, bg="white", fg=INK,
+                                       exportselection=False)
+        scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.history_list.yview)
+        self.history_list.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        self.history_list.pack(side="left", fill="both", expand=True)
+        self.history_list.bind("<<ListboxSelect>>", self._history_selected)
+
+        workspace = tk.Frame(self.history_tab, bg=PAGE)
+        workspace.grid(row=0, column=1, sticky="nsew")
+        chart = panel(workspace)
+        chart.pack(fill="both", expand=True)
+        toolbar = tk.Frame(chart, bg="white")
+        toolbar.pack(fill="x", padx=10, pady=(5, 2))
+        label(toolbar, "时间线", 13, bold=True).pack(side="left")
+        graph = tk.Frame(chart, bg="white")
+        graph.pack(fill="both", expand=True, padx=4, pady=(0, 5))
+        graph.columnconfigure(0, weight=1)
+        graph.rowconfigure(0, weight=1)
+        self.history_timeline = Timeline(graph, self._request_frame)
+        self.history_timeline.grid(row=0, column=0, sticky="nsew")
+        time_scroll = ttk.Scrollbar(graph, orient="horizontal", command=self.history_timeline.scroll_x)
+        time_scroll.grid(row=1, column=0, sticky="ew")
+        value_scroll = ttk.Scrollbar(graph, orient="vertical", command=self.history_timeline.scroll_y)
+        value_scroll.grid(row=0, column=1, sticky="ns")
+        self.history_timeline.attach_scrollbars(time_scroll, value_scroll)
+        for title, steps in (("+", 1), ("−", -1)):
+            ttk.Button(toolbar, text=title, width=3,
+                       command=lambda step=steps: self.history_timeline.zoom_x(step)).pack(side="right", padx=(5, 0))
+        self.history_timebase_combo = ttk.Combobox(
+            toolbar, values=tuple(map(timebase_label, TIMEBASE_US)), state="readonly",
+            width=12, height=14, font=(FONT, 9))
+        self.history_timebase_combo.current(TIMEBASE_US.index(self.history_timeline.timebase_us))
+        self.history_timebase_combo.pack(side="right", padx=(5, 0))
+        self.history_timebase_combo.bind("<<ComboboxSelected>>", lambda _event: self.history_timeline.set_timebase(
+            TIMEBASE_US[self.history_timebase_combo.current()]))
+        for title, action in (("跟随最新", self.history_timeline.set_follow),
+                              ("适应纵轴", self.history_timeline.fit_y),
+                              ("适应横轴", self.history_timeline.fit_x)):
+            ttk.Button(toolbar, text=title, command=action).pack(side="right", padx=(5, 0))
+        self.history_note = label(toolbar, CHART_HELP, 9, MUTED, anchor="w")
+        self.history_note.pack(side="left", fill="x", expand=True, padx=(9, 4))
+        self._history_help_width = tk_font.Font(font=self.history_note.cget("font")).measure(CHART_HELP) + 4
+
+        samples = panel(workspace)
+        samples.pack(fill="x", pady=(12, 0))
+        header = tk.Frame(samples, bg="white")
+        header.pack(fill="x", padx=12, pady=(7, 5))
+        label(header, "样本", 12, bold=True).pack(side="left")
+        self.history_metrics = label(header, size=9, color=MUTED)
+        self.history_metrics.pack(side="left", padx=10)
+        table_frame = tk.Frame(samples, bg="white")
+        table_frame.pack(fill="x", padx=12, pady=(0, 7))
+        table_frame.columnconfigure(0, weight=1)
+        self.history_table = ttk.Treeview(table_frame, show="headings", selectmode="browse", height=SAMPLE_ROWS)
+        self.history_table.grid(row=0, column=0, sticky="ew")
+        scroll = ttk.Scrollbar(table_frame, orient="horizontal", command=self.history_table.xview)
+        scroll.grid(row=1, column=0, sticky="ew")
+        self.history_sample_scroll = ttk.Scrollbar(table_frame, orient="vertical",
+                                                   command=self._scroll_history_samples)
+        self.history_sample_scroll.grid(row=0, column=1, sticky="ns")
+        self.history_table.configure(xscrollcommand=scroll.set)
+        for widget in (self.history_table, self.history_sample_scroll):
+            widget.bind("<MouseWheel>", self._history_wheel_samples)
+        self.history_table.bind("<<TreeviewSelect>>", self._history_table_selected)
+        self._history_table_columns(())
 
     def _device_layout(self):
         header = panel(self.device_tab)
@@ -864,6 +977,7 @@ class App:
                 self._show_device_details()
             elif event == "capture":
                 self.capture = data
+                self._capture_path = None
                 # 子进程确认连接后再把实际采样记录关联到本次探针与时钟。
                 self._capture_link = self._sampling_link
                 self.timeline.set_capture(data)
@@ -1001,10 +1115,17 @@ class App:
         periods = max(1, (now - self._frame_deadline_ns) // FRAME_PERIOD_NS + 1)
         self._frame_deadline_ns += periods * FRAME_PERIOD_NS
         self.timeline.draw()
+        if self._page.get() == "history":
+            self.history_timeline.draw()
         self._refresh_chart_header()
+        if self._page.get() == "history":
+            self._refresh_history_header()
         if self.timeline.selected is not self._rendered_cursor:
             self._rendered_cursor = self.timeline.selected
             self._refresh_samples(focus=self._rendered_cursor)
+        if self.history_timeline.selected is not self._rendered_history_cursor:
+            self._rendered_history_cursor = self.history_timeline.selected
+            self._refresh_history_samples(focus=self._rendered_history_cursor)
         if self.sampling is not None and not self.sampling.stopping and self.timeline.follow:
             self._schedule_frame(live=True)
 
@@ -1033,7 +1154,8 @@ class App:
         selected = self.timeline.selected
         capture = self.capture
         if capture is None:
-            self.export_button.configure(state="disabled")
+            self.save_button.configure(state="disabled")
+            self.save_as_button.configure(state="disabled")
             self.metrics.configure(text="")
             return
         # 新游标跳到对应页。浏览历史时页首保持稳定，直到用户滚回末尾或缓冲覆盖该页。
@@ -1044,7 +1166,9 @@ class App:
         if self._sample_start is not None:
             self._sample_start = start
         self._sample_view = (first, start, length)
-        self.export_button.configure(state="normal" if length else "disabled")
+        export_state = "normal" if length else "disabled"
+        self.save_button.configure(state=export_state)
+        self.save_as_button.configure(state=export_state)
         if not length:
             self.metrics.configure(text="")
             return
@@ -1065,18 +1189,198 @@ class App:
         self.metrics.configure(text=f"{stats.count:,} 行  ·  {stats.hz:.1f} Hz  ·  {missed_label} {stats.missed:,}  ·  "
                                     f"读失败 {stats.read_errors:,}  ·  覆盖 {stats.overwritten:,}")
 
-    def export(self):
+    def save_csv(self):
         capture = self.capture
         if not capture or not capture.bounds():
             return
-        path = filedialog.asksaveasfilename(parent=self.root, title="导出采样数据", defaultextension=".csv",
-                                            initialfile="dap-scope.csv", filetypes=[("CSV", "*.csv")])
-        if path:
+        # 保存总是按时间戳命名写入 captures 目录，不覆盖其他文件。
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = CAPTURE_DIR / f"dap-scope-{stamp}.csv"
+        suffix = 1
+        while path.exists():
+            path = CAPTURE_DIR / f"dap-scope-{stamp}-{suffix}.csv"
+            suffix += 1
+        self._write_csv(capture, path.resolve())
+
+    def save_csv_as(self):
+        capture = self.capture
+        if not capture or not capture.bounds():
+            return
+        try:
+            CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        initialdir = str(self._capture_path.parent) if self._capture_path else str(CAPTURE_DIR)
+        initialfile = self._capture_path.name if self._capture_path else "dap-scope.csv"
+        chosen = filedialog.asksaveasfilename(
+            parent=self.root, title="另存采样数据", defaultextension=".csv",
+            initialdir=initialdir, initialfile=initialfile, filetypes=[("CSV", "*.csv")])
+        if chosen:
+            self._write_csv(capture, Path(chosen).resolve())
+
+    def _write_csv(self, capture, path):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            capture.export(path)
+        except OSError as exc:
+            messagebox.showerror("保存失败", str(exc), parent=self.root)
+            return False
+        self._capture_path = path
+        if path.parent != CAPTURE_DIR.resolve() and path not in self._extra_csvs:
+            self._extra_csvs.append(path)
+        self.detail.set(f"已保存 {path.name}")
+        self._refresh_history_files()
+        return True
+
+    def _history_layout_ready(self) -> bool:
+        return hasattr(self, "history_list")
+
+    def _refresh_history_files(self, select=None):
+        files = []
+        if CAPTURE_DIR.is_dir():
             try:
-                capture.export(path)
-                self.detail.set(f"已导出 {Path(path).name}")
-            except OSError as exc:
-                messagebox.showerror("导出失败", str(exc), parent=self.root)
+                files = sorted((path.resolve() for path in CAPTURE_DIR.glob("*.csv")),
+                               key=lambda path: path.stat().st_mtime, reverse=True)
+            except OSError:
+                files = []
+        for path in self._extra_csvs:
+            if path.is_file() and path not in files:
+                files.append(path)
+        self._history_files = files
+        if not self._history_layout_ready():
+            return
+        self.history_list.delete(0, "end")
+        for path in files:
+            self.history_list.insert("end", path.name)
+        target = select or self._history_loaded_path
+        if target is not None:
+            try:
+                index = files.index(target)
+            except ValueError:
+                index = -1
+            if index >= 0:
+                self.history_list.selection_set(index)
+                self.history_list.see(index)
+
+    def _history_selected(self, _event):
+        picked = self.history_list.curselection()
+        if not picked or picked[0] >= len(self._history_files):
+            return
+        path = self._history_files[picked[0]]
+        if path != self._history_loaded_path:
+            self._open_history_csv(path)
+
+    def _import_history_csv(self):
+        chosen = filedialog.askopenfilename(
+            parent=self.root, title="导入 CSV",
+            initialdir=str(CAPTURE_DIR if CAPTURE_DIR.is_dir() else Path.home()),
+            filetypes=[("CSV", "*.csv"), ("全部文件", "*")])
+        if not chosen:
+            return
+        path = Path(chosen).resolve()
+        if not self._open_history_csv(path):
+            return
+        if path.parent != CAPTURE_DIR.resolve() and path not in self._extra_csvs:
+            self._extra_csvs.append(path)
+        self._refresh_history_files(select=path)
+
+    def _open_history_csv(self, path) -> bool:
+        try:
+            capture = load_csv(path)
+        except (OSError, ValueError, csv.Error) as exc:
+            self._refresh_history_files()
+            messagebox.showerror("无法打开 CSV", f"{path}\n{exc}", parent=self.root)
+            return False
+        self.history_capture = capture
+        self._history_loaded_path = path
+        self._rendered_history_cursor = None
+        self.history_timeline.set_capture(capture)
+        self.history_timeline.fit_x(HISTORY_TIMEBASE_US)
+        self._history_table_columns(capture.channels)
+        stats = capture.stats()
+        self.history_metrics.configure(
+            text=f"{path.name}  ·  {stats.count:,} 行  ·  {len(capture.channels)} 通道")
+        self._refresh_history_samples()
+        self._request_frame()
+        return True
+
+    def _refresh_history_header(self):
+        index = TIMEBASE_US.index(self.history_timeline.timebase_us)
+        if self.history_timebase_combo.current() != index:
+            self.history_timebase_combo.current(index)
+        selected = self.history_timeline.selected
+        help_text = (CHART_HELP if self.history_note.winfo_width() >= self._history_help_width
+                     else CHART_SHORT_HELP)
+        note = f"游标 {short_time(selected.time_us)}  ·  样本 {selected.sequence:,}" if selected else help_text
+        if self.history_note.cget("text") != note:
+            self.history_note.configure(text=note)
+
+    def _history_table_columns(self, channels):
+        self.history_table.delete(*self.history_table.get_children())
+        self._history_table_rows = {}
+        self._history_table_key = None
+        self._history_sample_start = None
+        self._history_sample_view = (0, 0, 0)
+        self.history_sample_scroll.set(0, 1)
+        columns = ("seq", "time", "read", "missed", *(f"ch{i}" for i in range(len(channels))))
+        headings = ("序号", "时间 (µs)", "读取 (µs)", "漏点", *(ch.name for ch in channels))
+        self.history_table.configure(columns=columns)
+        for key, name, width in zip(columns, headings, (66, 104, 86, 60, *([115] * len(channels)))):
+            self.history_table.heading(key, text=name, anchor="w")
+            self.history_table.column(key, width=width, minwidth=width,
+                                      stretch=key.startswith("ch"), anchor="w")
+
+    def _history_table_selected(self, _event):
+        picked = self.history_table.selection()
+        row = self._history_table_rows.get(picked[0]) if picked else None
+        if row is not None and row != self.history_timeline.selected:
+            self.history_timeline.select(row)
+            self._request_frame()
+
+    def _history_wheel_samples(self, event):
+        if event.delta:
+            units = max(1, abs(event.delta) // 120) * 3
+            self._scroll_history_samples("scroll", -units if event.delta > 0 else units, "units")
+        return "break"
+
+    def _scroll_history_samples(self, action, amount, unit=None):
+        first, start, length = self._history_sample_view
+        if length <= SAMPLE_ROWS:
+            return
+        last = first + length - SAMPLE_ROWS
+        if action == "moveto":
+            desired = first + round(float(amount) * length)
+        else:
+            desired = start + int(amount) * (SAMPLE_ROWS - 1 if unit == "pages" else 1)
+        self._history_sample_start = None if desired >= last else max(first, desired)
+        self._refresh_history_samples()
+
+    def _refresh_history_samples(self, *, focus=None):
+        capture = self.history_capture
+        if capture is None:
+            return
+        selected = self.history_timeline.selected
+        sequence = (focus.sequence if focus and str(focus.sequence) not in self._history_table_rows
+                    else None)
+        if focus:
+            self._history_sample_start = self._history_sample_view[1]
+        first, start, length, rows = capture.page(SAMPLE_ROWS, start=self._history_sample_start,
+                                                  sequence=sequence)
+        if self._history_sample_start is not None:
+            self._history_sample_start = start
+        self._history_sample_view = (first, start, length)
+        self.history_sample_scroll.set((start - first) / length, (start - first + len(rows)) / length)
+        key = (start, len(rows), selected.sequence if selected else None)
+        if key != self._history_table_key:
+            self._history_table_key = key
+            self.history_table.delete(*self.history_table.get_children())
+            self._history_table_rows = {str(row.sequence): row for row in rows}
+            for ident, row in self._history_table_rows.items():
+                self.history_table.insert("", "end", iid=ident, values=(
+                    row.sequence, row.time_us, row.read_us, row.missed_before,
+                    *(display_value(value) for value in row.values)))
+            if selected and str(selected.sequence) in self._history_table_rows:
+                self.history_table.selection_set(str(selected.sequence))
 
 
 def main():

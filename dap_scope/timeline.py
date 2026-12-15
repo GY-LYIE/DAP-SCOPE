@@ -112,6 +112,8 @@ class Timeline(tk.Canvas):
         self.start = 0.0
         self.y_view: tuple[float, float] | None = None
         self._auto_y = (-1.0, 1.0)
+        # 自动量程只累积扩大，手动适应纵轴时才按当前画面重新取范围。
+        self._auto_extents: tuple[float, float] | None = None
         self._drag = None
         self._hover = None
         self._cursor_key = None
@@ -148,6 +150,7 @@ class Timeline(tk.Canvas):
         self.follow = True
         self.start = 0.0
         self.y_view = None
+        self._auto_extents = None
         self._waveform = Waveform()
         self.changed()
 
@@ -156,22 +159,28 @@ class Timeline(tk.Canvas):
         self.selected = None
         self.changed()
 
-    def fit_x(self):
+    def fit_x(self, timebase_us=None):
         bounds = self.capture.bounds() if self.capture else None
         self.follow = False
         self.start = bounds[0] if bounds else 0
-        self.timebase_us = DEFAULT_TIMEBASE_US
-        if bounds and bounds[1] > bounds[0]:
-            # 只调整横轴，向上取时基档位以容纳缓冲中首尾样本。
-            required = (bounds[1] - bounds[0]) / self._time_divisions
-            index = min(bisect.bisect_left(TIMEBASE_US, required), len(TIMEBASE_US) - 1)
-            self.timebase_us = TIMEBASE_US[index]
+        if timebase_us is not None:
+            # 指定档位时从首样本开始显示，不按全程时长另选时基。
+            self.timebase_us = timebase_us
+        else:
+            self.timebase_us = DEFAULT_TIMEBASE_US
+            if bounds and bounds[1] > bounds[0]:
+                # 只调整横轴，向上取时基档位以容纳缓冲中首尾样本。
+                required = (bounds[1] - bounds[0]) / self._time_divisions
+                index = min(bisect.bisect_left(TIMEBASE_US, required), len(TIMEBASE_US) - 1)
+                self.timebase_us = TIMEBASE_US[index]
         self.span = self.timebase_us * self._time_divisions
         self.changed()
 
     def fit_y(self):
-        # 恢复当前时间窗口的纵轴自动量程，保留横轴位置、时基和跟随状态。
+        # 按当前时间窗口重新适应纵轴，清除此前累积的自动量程。
         self.y_view = None
+        self._auto_extents = None
+        self._drawn = None
         self.changed()
 
     def select(self, row: Sample):
@@ -410,6 +419,14 @@ class Timeline(tk.Canvas):
         bottom = height - axis_line - 11
         divisions = max(2, (bottom - legend_line - axis_line) // 48)
         if math.isfinite(low):
+            # 自动量程只扩大不缩小，窗口滑过历史峰值时保持当前纵轴范围。
+            if self._auto_extents is None:
+                self._auto_extents = (low, high)
+            else:
+                ext_low, ext_high = self._auto_extents
+                if low < ext_low or high > ext_high:
+                    self._auto_extents = (min(low, ext_low), max(high, ext_high))
+            low, high = self._auto_extents
             # 自动适应为常值保留刻度空间，为变化信号保留上下边距。
             margin = (high - low) * 0.04 if high > low else max(1, abs(low) * 0.04)
             step = _tick_step(high - low + 2 * margin, divisions)
@@ -499,7 +516,7 @@ class Timeline(tk.Canvas):
                         coords.extend((x, y))
                 if len(coords) > 2:
                     self._paint(("wave", index, slot), "line", "waves", *coords,
-                                fill=color, width=2)
+                                fill=color, width=1)
                 else:
                     x, dot_y = coords
                     self._paint(("dot", index, slot), "oval", "waves",
@@ -597,5 +614,5 @@ class Timeline(tk.Canvas):
 
     def _cursor_badge(self, paint, key, x0, x1, y, height, text, color):
         paint(("badge", key), "rectangle", x0, y - height / 2, x1, y + height / 2,
-              fill="white", outline=color)
+              fill="white", outline=color, width=2)
         paint(("readout", key), "text", x0 + 4, y, text=text, anchor="w", fill=INK, font=self._axis_font)

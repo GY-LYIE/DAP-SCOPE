@@ -1,5 +1,6 @@
 import bisect
 import csv
+import re
 import struct
 import threading
 import time
@@ -68,11 +69,12 @@ class Stats:
 
 
 class Capture:
-    def __init__(self, channels: tuple[Channel, ...], rate_hz: int | None, source: str):
+    def __init__(self, channels: tuple[Channel, ...], rate_hz: int | None, source: str,
+                 maxlen: int | None = BUFFER_ROWS):
         self.channels = channels
         self.rate_hz = rate_hz
         self.source = source
-        self._rows = deque(maxlen=BUFFER_ROWS)
+        self._rows = deque(maxlen=maxlen)
         self._lock = threading.Lock()
         self._count = self._missed = self._read_errors = self._first_us = 0
 
@@ -154,6 +156,107 @@ class Capture:
             for sample in rows:
                 writer.writerow([sample.sequence, sample.time_us, sample.read_us,
                                  sample.missed_before, self.source, *sample.values])
+
+
+_CSV_CHANNEL = re.compile(r"^(.*?)\s*\[([A-Za-z0-9_]+)\s*@\s*0x([0-9A-Fa-f]+)\]\s*$")
+_META_COLUMNS = {"sequence", "time_us", "read_us", "missed_before", "source"}
+
+
+def _parse_channel_header(text: str, index: int) -> Channel:
+    cleaned = " ".join(text.split())
+    match = _CSV_CHANNEL.match(text)
+    if match:
+        name, kind, address = match.group(1).strip(), match.group(2), match.group(3)
+        try:
+            return Channel(name, int(address, 16), kind)
+        except ValueError:
+            pass
+    # 非本程序导出的列按通用浮点通道处理，仍可使用游标与样本表。
+    return Channel(cleaned or f"CH{index + 1}", index, "f32")
+
+
+def _parse_cell(text: str, kind: str):
+    text = text.strip()
+    if not text:
+        return None
+    if kind == "f32":
+        try:
+            return float(text)
+        except ValueError:
+            return None
+    try:
+        return int(text)
+    except ValueError:
+        try:
+            return int(float(text))
+        except (ValueError, OverflowError):
+            return None
+
+
+def load_csv(path) -> Capture:
+    # 读取本程序导出的 CSV，也兼容含时间列与数值列的其他 CSV 文件。
+    with open(path, newline="", encoding="utf-8-sig") as source:
+        reader = csv.reader(source)
+        try:
+            header = next(reader)
+        except StopIteration:
+            raise ValueError("CSV 文件为空。")
+        names = [name.strip() for name in header]
+        lowered = [name.lower() for name in names]
+        if "time_us" not in lowered:
+            raise ValueError("CSV 缺少 time_us 列。")
+        indices = {name: lowered.index(name) if name in lowered else None
+                   for name in ("sequence", "time_us", "read_us", "missed_before", "source")}
+        channel_columns = [(i, name) for i, name in enumerate(names)
+                           if lowered[i] not in _META_COLUMNS]
+        if not channel_columns:
+            raise ValueError("CSV 中没有可绘制的数值列。")
+        channels = tuple(_parse_channel_header(name, slot)
+                         for slot, (_, name) in enumerate(channel_columns))
+        channel_indices = [i for i, _ in channel_columns]
+        samples = []
+        export_source = None
+        sequence_fallback = 0
+        last_sequence = 0
+
+        def cell(row, index):
+            return row[index] if index is not None and index < len(row) else ""
+
+        for line_number, row in enumerate(reader, start=2):
+            if not row or all(not value.strip() for value in row):
+                continue
+            try:
+                time_us = int(cell(row, indices["time_us"]).strip())
+            except ValueError:
+                raise ValueError(f"第 {line_number} 行的 time_us 无效。")
+            sequence_fallback += 1
+            try:
+                sequence = int(cell(row, indices["sequence"]).strip())
+            except ValueError:
+                sequence = sequence_fallback
+            if sequence <= last_sequence:
+                sequence = last_sequence + 1
+            last_sequence = sequence
+            read_text = cell(row, indices["read_us"]).strip()
+            missed_text = cell(row, indices["missed_before"]).strip()
+            try:
+                read_us = int(read_text) if read_text else 0
+            except ValueError:
+                read_us = 0
+            try:
+                missed_before = int(missed_text) if missed_text else 0
+            except ValueError:
+                missed_before = 0
+            if export_source is None:
+                export_source = cell(row, indices["source"]).strip() or None
+            values = tuple(_parse_cell(cell(row, index), channel.kind)
+                           for index, channel in zip(channel_indices, channels))
+            samples.append(Sample(sequence, time_us, read_us, missed_before, values))
+    if not samples:
+        raise ValueError("CSV 中没有样本行。")
+    capture = Capture(channels, None, export_source or str(path), maxlen=None)
+    capture.append_batch(tuple(samples))
+    return capture
 
 
 def record(capture: SampleSink, stop,

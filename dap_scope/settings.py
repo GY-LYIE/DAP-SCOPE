@@ -18,6 +18,16 @@ def _settings_path() -> Path:
 CHANNEL_SETTINGS = _settings_path()
 
 
+def capture_dir() -> Path:
+    # 保存的 CSV 默认放在程序旁，回放页按该目录列出文件。
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "captures"
+    return Path(__file__).resolve().parent.parent / "captures"
+
+
+CAPTURE_DIR = capture_dir()
+
+
 def load_settings(path: Path) -> tuple[list[Channel], Path | None]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
