@@ -75,7 +75,7 @@ On startup the application shows an empty timeline while it scans for both types
 5. **Inspect and save.** Hover over the solid, color-coded waveforms to see the nearest sample time and channel values. Click to pin the cursor, or select a row to move it. While pinned, hovering displays the signed time difference between the hovered sample and the pinned sample. Use the wheel or the vertical scrollbar to browse retained samples. After stopping, you can keep browsing and save CSV: **Save** writes a timestamped file to `captures/`, and **Save As** lets you choose a path. Starting a new capture replaces the previous record.
 6. **Redraw historical data.** Switch to the **Curve Redraw** tab and pick a CSV from the History Data list on the left, or click **Import CSV…** to load a file from another location.
 
-Channel settings, the selected firmware file, and RTT settings (read mode, control block address, up-channel) are saved in `.dap-scope.json`. **Add Variables** reopens the saved file, and **Change Firmware** opens the file chooser.
+Channel settings, the selected firmware file, a firmware fingerprint, and RTT settings (read mode, control block address, up-channel) are saved in `.dap-scope.json`. **Add Variables** reopens the saved file, and **Change Firmware** opens the file chooser. When the firmware file (AXF/ELF) is rebuilt or replaced, existing channel addresses are re-resolved by variable name from the new firmware and saved automatically; channels that are missing or whose type or width changed are removed with a warning instead of silently reading stale addresses.
 
 ## RTT Reading
 

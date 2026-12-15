@@ -13,11 +13,12 @@ from tkinter import filedialog, font as tk_font, messagebox, ttk
 
 from .acquisition import FORMATS, MAX_CHANNELS, Capture, Channel, load_csv
 from .device_details import DeviceDetails, read_device_details
-from .firmware import find_symbol_address, load_symbols
+from .firmware import find_symbol_address, firmware_stamp, load_symbols, relink_channels
 from .probe import ProbeInfo, list_probes
 from .rtt import RTTConfig
 from .sampling_process import SamplingProcess
-from .settings import CAPTURE_DIR, CHANNEL_SETTINGS, RTTSettings, load_rtt_settings, load_settings, save_settings
+from .settings import (CAPTURE_DIR, CHANNEL_SETTINGS, RTTSettings, load_firmware_stamp, load_rtt_settings,
+                       load_settings, save_settings)
 from .timeline import BORDER, COLORS, INK, MUTED, TIMEBASE_US, Timeline, display_value, short_time, timebase_label
 
 
@@ -66,7 +67,7 @@ class App:
         self.detail = tk.StringVar()
         self.settings_path = settings_path
         self.settings_error = ""
-        # 启动时只恢复路径，第一次打开选择器时再读取固件符号。
+        # 启动时恢复路径；固件发生变化时再解析符号并按变量名刷新通道地址。
         try:
             self.channels, self.firmware_path = load_settings(self.settings_path)
         except (OSError, ValueError) as exc:
@@ -78,6 +79,9 @@ class App:
             value=f"0x{rtt_settings.address:08X}" if rtt_settings.address is not None else "")
         self.rtt_channel = tk.StringVar(value=str(rtt_settings.channel))
         self._firmware_cache = None
+        self._firmware_stamp = load_firmware_stamp(self.settings_path)
+        self._firmware_notice = ""
+        self._firmware_warning = ""
         self.probes: list[ProbeInfo] = []  # 同一列表保留各探针的后端与序列号。
         self.capture: Capture | None = None
         self._capture_path: Path | None = None
@@ -116,7 +120,10 @@ class App:
         self._history_sample_view = (0, 0, 0)
         self._rendered_history_cursor = None
         self._edit_buttons = []
+        self._sync_firmware_on_load()
         self._layout()
+        if self._firmware_warning:
+            self.root.after(150, self._show_firmware_warning)
         self.scan()
         self._poll()
         self._sample_tick()
@@ -854,9 +861,81 @@ class App:
         window.bind("<Escape>", lambda _event: window.destroy())
         return window
 
+    def _firmware_symbols(self, path):
+        stamp = firmware_stamp(path)
+        if stamp is None:
+            raise OSError(f"无法读取固件文件：{path}")
+        key = path, stamp.sha256
+        if not self._firmware_cache or self._firmware_cache[0] != key:
+            self._firmware_cache = key, load_symbols(path)
+        return stamp, self._firmware_cache[1]
+
+    def _apply_firmware_sync(self, path, stamp, symbols):
+        # 按变量名刷新已有通道地址；无法匹配的通道从列表移除，避免继续读取旧地址。
+        result = relink_channels(self.channels, symbols)
+        self.channels = list(result.channels)
+        self.firmware_path = path
+        self._firmware_stamp = stamp
+        self.settings_error = ""
+        notices = []
+        if result.changed:
+            notices.append(f"固件已更新，已按新符号刷新 {len(result.changed)} 个通道地址。")
+        if result.invalid:
+            notices.append(f"已移除 {len(result.invalid)} 个失效通道。")
+        try:
+            save_settings(self.settings_path, self.channels, path,
+                          self._current_rtt_settings(), stamp)
+        except OSError as exc:
+            notices.append(f"通道地址未能保存：{exc}")
+        self._firmware_notice = "  ".join(notices)
+        if result.invalid:
+            details = "\n".join(f"· {name}：{reason}" for name, reason in result.invalid)
+            self._firmware_warning = (
+                f"固件 {path.name} 已变化，以下通道无法按变量名重新匹配，已从通道列表移除：\n"
+                f"{details}\n请点击「添加变量」重新选择这些变量。")
+        else:
+            self._firmware_warning = ""
+        return result
+
+    def _sync_firmware_on_load(self):
+        if not self.channels or self.firmware_path is None:
+            return
+        try:
+            stamp, symbols = self._firmware_symbols(self.firmware_path)
+        except Exception as exc:
+            self._firmware_notice = f"未校验通道地址：{exc}"
+            return
+        if stamp != self._firmware_stamp:
+            self._apply_firmware_sync(self.firmware_path, stamp, symbols)
+
+    def _refresh_firmware_if_changed(self):
+        if not self.channels or self.firmware_path is None:
+            return
+        try:
+            stamp, symbols = self._firmware_symbols(self.firmware_path)
+        except Exception as exc:
+            self._firmware_notice = f"未校验通道地址：{exc}"
+            return
+        if stamp == self._firmware_stamp:
+            return
+        result = self._apply_firmware_sync(self.firmware_path, stamp, symbols)
+        self._sync_controls()
+        if self._firmware_notice:
+            self.detail.set(self._firmware_notice)
+        if result.invalid:
+            self._show_firmware_warning()
+
+    def _show_firmware_warning(self):
+        warning = self._firmware_warning
+        if not warning or self.closing:
+            return
+        self._firmware_warning = ""
+        messagebox.showwarning("通道地址已更新", warning, parent=self.root)
+
     def _save_channel_list(self, channels, window):
         try:
-            save_settings(self.settings_path, channels, self.firmware_path, self._current_rtt_settings())
+            save_settings(self.settings_path, channels, self.firmware_path,
+                          self._current_rtt_settings(), self._firmware_stamp)
         except OSError as exc:
             messagebox.showerror("无法保存通道", str(exc), parent=window)
             return False
@@ -932,21 +1011,19 @@ class App:
             path = Path(chosen)
 
         try:
-            stat = path.stat()
-            # 同一路径重新编译后重新解析，从新固件取成员地址和类型。
-            key = path, stat.st_mtime_ns, stat.st_size
-            if not self._firmware_cache or self._firmware_cache[0] != key:
-                self._firmware_cache = key, load_symbols(path)
-            symbols = self._firmware_cache[1]
-            if path != self.firmware_path:
-                # 新文件解析和保存都成功后才替换上次选定的路径。
-                save_settings(self.settings_path, self.channels, path, self._current_rtt_settings())
-                self.firmware_path = path
-                self.settings_error = ""
-                self.change_firmware_button.configure(state="normal")
+            # 同一路径重新编译后内容指纹变化，会重新解析并刷新已有通道地址。
+            stamp, symbols = self._firmware_symbols(path)
         except Exception as exc:
             messagebox.showerror("无法导入固件", f"{path}\n{exc}", parent=self.root)
             return
+        if path != self.firmware_path or stamp != self._firmware_stamp:
+            result = self._apply_firmware_sync(path, stamp, symbols)
+            self.change_firmware_button.configure(state="normal")
+            self._sync_controls()
+            if self._firmware_notice:
+                self.detail.set(self._firmware_notice)
+            if result.invalid:
+                self._show_firmware_warning()
         if len(self.channels) >= MAX_CHANNELS:
             return
         window = self._dialog(f"固件符号 · {path.name}", 650, 450)
@@ -1097,7 +1174,7 @@ class App:
     def _persist_rtt_settings(self):
         try:
             save_settings(self.settings_path, self.channels, self.firmware_path,
-                          self._current_rtt_settings())
+                          self._current_rtt_settings(), self._firmware_stamp)
         except OSError:
             pass
 
@@ -1137,6 +1214,7 @@ class App:
     def start(self):
         if self.sampling is not None or self.scanning or self.reading_device or self.closing:
             return
+        self._refresh_firmware_if_changed()
         try:
             clock_hz = self._swd_clock_hz()
         except ValueError:
@@ -1243,6 +1321,8 @@ class App:
                 self.detail.set("  ".join((summary, *errors)))
                 if self.settings_error:
                     self.detail.set(f"{self.detail.get()}  未恢复通道配置 · {self.settings_error}")
+                if self._firmware_notice:
+                    self.detail.set(f"{self.detail.get()}  {self._firmware_notice}")
                 self._probe_selected()
             elif event == "device_details":
                 self.reading_device = False

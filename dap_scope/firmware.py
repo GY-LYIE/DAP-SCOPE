@@ -1,6 +1,7 @@
+import hashlib
 from dataclasses import dataclass
 
-from .acquisition import FORMATS
+from .acquisition import FORMATS, Channel
 
 
 @dataclass(frozen=True)
@@ -16,6 +17,72 @@ class Symbol:
     size: int
     kind: str | None = None
     groups: tuple[SymbolGroup, ...] = ()
+
+
+@dataclass(frozen=True)
+class FirmwareStamp:
+    mtime_ns: int
+    size: int
+    sha256: str
+
+
+@dataclass(frozen=True)
+class RelinkResult:
+    channels: tuple[Channel, ...]
+    changed: tuple[str, ...]
+    invalid: tuple[tuple[str, str], ...]
+
+
+def firmware_stamp(path) -> FirmwareStamp | None:
+    # 修改时间或文件内容任一变化都会产生不同指纹；文件不可读时返回 None。
+    try:
+        stat = path.stat()
+        digest = hashlib.sha256()
+        with open(path, "rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return FirmwareStamp(stat.st_mtime_ns, stat.st_size, digest.hexdigest())
+
+
+def relink_channels(channels: list[Channel], symbols: list[Symbol]) -> RelinkResult:
+    # 固件重新链接后 RAM 地址可能整体移动，按变量名从新符号表恢复地址。
+    by_name: dict[str, list[Symbol]] = {}
+    for symbol in symbols:
+        by_name.setdefault(symbol.name, []).append(symbol)
+    kept: list[Channel] = []
+    changed: list[str] = []
+    invalid: list[tuple[str, str]] = []
+
+    def compatible(channel: Channel, symbol: Symbol) -> bool:
+        if symbol.kind is not None:
+            return symbol.kind == channel.kind
+        return symbol.size == FORMATS[channel.kind].size
+
+    for channel in channels:
+        candidates = by_name.get(channel.name, [])
+        if not candidates:
+            invalid.append((channel.name, "固件符号表中找不到该变量"))
+            continue
+        if len(candidates) > 1:
+            matches = [symbol for symbol in candidates if compatible(channel, symbol)]
+            if len(matches) != 1:
+                invalid.append((channel.name, "固件中存在多个同名符号"))
+                continue
+            symbol = matches[0]
+        else:
+            symbol = candidates[0]
+        if symbol.kind is not None and symbol.kind != channel.kind:
+            invalid.append((channel.name, f"类型已变化：{channel.kind} → {symbol.kind}"))
+            continue
+        if symbol.kind is None and symbol.size != FORMATS[channel.kind].size:
+            invalid.append((channel.name, f"宽度已变化：{FORMATS[channel.kind].size} → {symbol.size} 字节"))
+            continue
+        if symbol.address != channel.address:
+            changed.append(channel.name)
+        kept.append(Channel(channel.name, symbol.address, channel.kind))
+    return RelinkResult(tuple(kept), tuple(changed), tuple(invalid))
 
 
 def _attribute(die, name):

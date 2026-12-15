@@ -5,6 +5,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .acquisition import MAX_CHANNELS, Channel
+from .firmware import FirmwareStamp
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,23 @@ def load_settings(path: Path) -> tuple[list[Channel], Path | None]:
     return channels, Path(firmware) if firmware else None
 
 
+def load_firmware_stamp(path: Path) -> FirmwareStamp | None:
+    # 记录上次解析通道地址时的固件指纹，用于判断重新编译或更换固件。
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    stamp = raw.get("firmware_stamp")
+    if not isinstance(stamp, dict):
+        return None
+    mtime_ns, size, sha256 = stamp.get("mtime_ns"), stamp.get("size"), stamp.get("sha256")
+    if type(mtime_ns) is not int or type(size) is not int or not isinstance(sha256, str):
+        return None
+    return FirmwareStamp(mtime_ns, size, sha256)
+
+
 def load_rtt_settings(path: Path) -> RTTSettings:
     # RTT 选项存放在同一配置文件的 rtt 字段，旧配置没有该字段时使用默认值。
     try:
@@ -87,7 +105,7 @@ def load_rtt_settings(path: Path) -> RTTSettings:
 
 
 def save_settings(path: Path, channels: list[Channel], firmware: Path | None,
-                  rtt: RTTSettings | None = None):
+                  rtt: RTTSettings | None = None, firmware_stamp: FirmwareStamp | None = None):
     # 同目录临时文件写完后再替换，写入失败时保留上一次完整的配置。
     pending = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
     pending_path = Path(pending.name)
@@ -95,6 +113,10 @@ def save_settings(path: Path, channels: list[Channel], firmware: Path | None,
         with pending:
             data = {"firmware": str(firmware) if firmware else None,
                     "channels": [asdict(channel) for channel in channels]}
+            if firmware_stamp is not None:
+                data["firmware_stamp"] = {"mtime_ns": firmware_stamp.mtime_ns,
+                                          "size": firmware_stamp.size,
+                                          "sha256": firmware_stamp.sha256}
             if rtt is not None:
                 data["rtt"] = {"enabled": rtt.enabled, "address": rtt.address, "channel": rtt.channel}
             json.dump(data, pending, ensure_ascii=False, indent=2)
