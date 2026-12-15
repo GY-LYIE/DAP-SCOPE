@@ -8,6 +8,7 @@ from ctypes import wintypes
 
 from .acquisition import HIGH_RATE_HZ, Capture, Channel, Sample
 from .probe import ProbeInfo, open_sampler
+from .rtt import RTTConfig
 
 
 BATCH_INTERVAL_US = 16_000  # 约 16 ms 封批，兼顾跨进程传输次数和界面延迟。
@@ -51,14 +52,15 @@ def _raise_windows_sampling_priority():
     kernel.SetThreadPriority(kernel.GetCurrentThread(), 1)  # THREAD_PRIORITY_ABOVE_NORMAL
 
 
-def _run_worker(probe: ProbeInfo, clock_hz: int, channels: tuple[Channel, ...], rate_hz: int | None, stop, outbox):
+def _run_worker(probe: ProbeInfo, clock_hz: int, channels: tuple[Channel, ...], rate_hz: int | None, stop, outbox,
+                rtt: RTTConfig | None = None):
     sink = _BatchSink(rate_hz, outbox)
     error = ""
     try:
         # 子进程按扫描时记录的后端打开探针，并在同一进程读取和断开。
         # 连接前已点击停止时直接收尾，避免等待一次无用的 SWD 附加。
         if not stop.is_set():
-            with open_sampler(probe, clock_hz, channels, rate_hz) as run:
+            with open_sampler(probe, clock_hz, channels, rate_hz, rtt) as run:
                 if not stop.is_set():
                     # 在通知界面开始前设置优先级，采样进程退出时由 Windows 回收。
                     if sys.platform == "win32" and rate_hz is not None and rate_hz >= HIGH_RATE_HZ:
@@ -78,7 +80,8 @@ def _run_worker(probe: ProbeInfo, clock_hz: int, channels: tuple[Channel, ...], 
 
 
 class SamplingProcess:
-    def __init__(self, probe: ProbeInfo, clock_hz: int, capture: Capture, messages: queue.SimpleQueue):
+    def __init__(self, probe: ProbeInfo, clock_hz: int, capture: Capture, messages: queue.SimpleQueue,
+                 rtt: RTTConfig | None = None):
         context = mp.get_context("spawn")
         self._capture = capture
         self._messages = messages
@@ -88,7 +91,7 @@ class SamplingProcess:
         self._outbox = context.Queue(maxsize=128)
         self._process = context.Process(
             target=_run_worker,
-            args=(probe, clock_hz, capture.channels, capture.rate_hz, self._stop, self._outbox),
+            args=(probe, clock_hz, capture.channels, capture.rate_hz, self._stop, self._outbox, rtt),
             name="DAP Scope 采样",
         )
 

@@ -175,6 +175,27 @@ def _dwarf_symbols(elf, writable, objects):
     return typed, covered
 
 
+def find_symbol_address(path, names=("_SEGGER_RTT", "SEGGER_RTT")) -> int | None:
+    # 从 ELF 符号表查找 RTT 控制块等固定符号地址，不依赖 DWARF 调试信息。
+    try:
+        from elftools.elf.elffile import ELFFile
+    except ImportError as exc:
+        raise RuntimeError("查找固件符号需要安装 requirements.txt 中的 pyelftools。") from exc
+
+    with open(path, "rb") as stream:
+        elf = ELFFile(stream)
+        for section_name in (".symtab", ".dynsym"):
+            table = elf.get_section_by_name(section_name)
+            if table is None:
+                continue
+            for entry in table.iter_symbols():
+                if entry.name in names and entry["st_shndx"] != "SHN_UNDEF":
+                    address = int(entry["st_value"])
+                    if address:
+                        return address
+    return None
+
+
 def load_symbols(path) -> list[Symbol]:
     try:
         from elftools.elf.elffile import ELFFile

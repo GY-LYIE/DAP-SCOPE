@@ -1,10 +1,17 @@
 import json
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .acquisition import MAX_CHANNELS, Channel
+
+
+@dataclass(frozen=True)
+class RTTSettings:
+    enabled: bool = False
+    address: int | None = None
+    channel: int = 0
 
 
 def _settings_path() -> Path:
@@ -58,7 +65,29 @@ def load_settings(path: Path) -> tuple[list[Channel], Path | None]:
     return channels, Path(firmware) if firmware else None
 
 
-def save_settings(path: Path, channels: list[Channel], firmware: Path | None):
+def load_rtt_settings(path: Path) -> RTTSettings:
+    # RTT 选项存放在同一配置文件的 rtt 字段，旧配置没有该字段时使用默认值。
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return RTTSettings()
+    if not isinstance(raw, dict):
+        return RTTSettings()
+    rtt = raw.get("rtt")
+    if not isinstance(rtt, dict):
+        return RTTSettings()
+    enabled = bool(rtt.get("enabled", False))
+    address = rtt.get("address")
+    if type(address) is not int or not 0 <= address <= 0xFFFFFFFF:
+        address = None
+    channel = rtt.get("channel", 0)
+    if type(channel) is not int or not 0 <= channel <= 31:
+        channel = 0
+    return RTTSettings(enabled, address, channel)
+
+
+def save_settings(path: Path, channels: list[Channel], firmware: Path | None,
+                  rtt: RTTSettings | None = None):
     # 同目录临时文件写完后再替换，写入失败时保留上一次完整的配置。
     pending = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
     pending_path = Path(pending.name)
@@ -66,6 +95,8 @@ def save_settings(path: Path, channels: list[Channel], firmware: Path | None):
         with pending:
             data = {"firmware": str(firmware) if firmware else None,
                     "channels": [asdict(channel) for channel in channels]}
+            if rtt is not None:
+                data["rtt"] = {"enabled": rtt.enabled, "address": rtt.address, "channel": rtt.channel}
             json.dump(data, pending, ensure_ascii=False, indent=2)
             pending.write("\n")
         pending_path.replace(path)

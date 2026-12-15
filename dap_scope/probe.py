@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from functools import cache
 
 from .acquisition import Channel, FORMATS, Sample, record
+from .rtt import RTTConfig, RTTReader, RTTStream
 
 
 ReadRequest = tuple[int, int]
@@ -297,10 +298,16 @@ def _make_hss_reader(session, channels, rate_hz):
 
 
 @contextmanager
-def open_sampler(probe_info: ProbeInfo, clock_hz: int, channels: tuple[Channel, ...], rate_hz: int | None):
+def open_sampler(probe_info: ProbeInfo, clock_hz: int, channels: tuple[Channel, ...], rate_hz: int | None,
+                 rtt: RTTConfig | None = None):
     # J-Link 优先使用探针端 HSS；探针或目标不支持时回退到主机逐轮读取。
     with probe_session(probe_info, clock_hz) as session:
         session.open()
+        if rtt is not None:
+            # RTT 通过同一 SWD 内存访问路径读取，CMSIS-DAP（DAP-Link）和 J-Link 都适用。
+            reader = RTTReader(RTTStream(session.target, rtt.address, rtt.channel), channels)
+            yield reader.run
+            return
         if probe_info.backend == "jlink" and session.probe is not None:
             hss_reader = _make_hss_reader(session, channels, rate_hz)
             if hss_reader is not None:

@@ -128,7 +128,6 @@ class Timeline(tk.Canvas):
         self._plot_x = (0, 1)
         self._plot_y: tuple[int, int] | None = None
         self._time_scroll = self._value_scroll = None
-        self._legend_font = tk_font.Font(self, family="Microsoft YaHei UI", size=9, weight="bold")
         self._axis_font = tk_font.Font(self, family="Consolas", size=9)
         self.bind("<Configure>", lambda _event: self.changed())
         self.bind("<Motion>", self._hover_cursor)
@@ -398,8 +397,6 @@ class Timeline(tk.Canvas):
                     if value > high:
                         high = value
         axis_line = self._axis_font.metrics("linespace")
-        legend_line = self._legend_font.metrics("linespace")
-        legend_y = 2 + legend_line // 2
         bottom = height - axis_line - 11
         divisions = max(2, (bottom - axis_line) // 48)
         if math.isfinite(low):
@@ -422,8 +419,7 @@ class Timeline(tk.Canvas):
         first_y, last_y = math.ceil(y_min / y_step), math.floor(y_max / y_step)
         ticks = [(index * y_step, f"{index * y_step:.10g}") for index in range(first_y, last_y + 1)]
         # 左侧只为实际刻度宽度留空间，短刻度时绘图区延伸到更靠左的位置。
-        label_width = max(self._legend_font.measure("数值"),
-                          max((self._axis_font.measure(text) for _, text in ticks), default=0))
+        label_width = max((self._axis_font.measure(text) for _, text in ticks), default=0)
         left, right = max(46, label_width + 12), width - 9
         if right - left <= 37:
             self._finish_frame()
@@ -455,8 +451,6 @@ class Timeline(tk.Canvas):
 
         self._paint("plot", "rectangle", "background", left, top, right, bottom, fill="#F6FAFC", outline=BORDER)
         self._paint("ruler", "rectangle", "background", left, bottom, right, height, fill="#F0F5F9", outline="")
-        self._paint("ylabel", "text", "legend", left - 7, legend_y, text="数值",
-                    fill=MUTED, anchor="e", font=self._legend_font)
         for slot, (value, text) in enumerate(ticks):
             y = y_at(value)
             self._paint(("ygrid", slot), "line", "scales", left, y, right, y,
