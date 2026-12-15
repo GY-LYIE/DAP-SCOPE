@@ -2,6 +2,7 @@ import ctypes
 import math
 import os
 import struct
+import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import cache
@@ -188,10 +189,12 @@ class _HSSReader:
     # J-Link 探针端按固定周期采样，主机只批量取走带时间戳的原始数据。
     BUFFER_BYTES = 8192
 
-    def __init__(self, hss, period_us: int, timestamp_us: bool, blocks, channels):
+    def __init__(self, hss, period_us: int, timestamp_us: bool, blocks, channels, flags: int = 0):
         self.hss = hss
         self.period_us = period_us
         self.timestamp_us = timestamp_us
+        self._blocks = tuple(blocks)
+        self._flags = flags
         offsets = []
         position = 4  # 每条记录开头为 32 位时间戳。
         for _, num_bytes in blocks:
@@ -203,13 +206,35 @@ class _HSSReader:
         self._buffer = ctypes.create_string_buffer(
             self.record_size * max(1, self.BUFFER_BYTES // self.record_size))
 
-    def run(self, sink, stop):
+    def run(self, sink, stop, pause=None):
         last_raw = None
         sequence = 0
         time_us = 0
         # 默认毫秒时间戳的精度为 1 ms，按不短于 1 ms 的周期统计漏点避免误报。
         miss_period = self.period_us if self.timestamp_us else max(self.period_us, 1000)
         while not stop.is_set():
+            if pause is not None and pause.is_set():
+                flush = getattr(sink, "flush", None)
+                if callable(flush):
+                    try:
+                        flush(wait=False)
+                    except TypeError:
+                        flush()
+                # 暂停时停止探针端 HSS，继续时以相同配置重启，并丢弃暂停期间的数据。
+                with suppress(Exception):
+                    self.hss.stop()
+                while pause.is_set() and not stop.is_set():
+                    time.sleep(0.01)
+                if stop.is_set():
+                    break
+                status = self.hss.start(self._blocks, self.period_us, self._flags)
+                if status < 0:
+                    raise RuntimeError(f"J-Link HSS 恢复采样失败（错误码 {status}）。")
+                if last_raw is not None:
+                    # 重启后时间戳起点可能重置，续采首点延续一个采样周期。
+                    time_us += miss_period
+                last_raw = None
+                continue
             count = self.hss.read(self._buffer)
             if count < 0:
                 raise RuntimeError(f"J-Link HSS 读取失败（错误码 {count}）。")
@@ -294,7 +319,7 @@ def _make_hss_reader(session, channels, rate_hz):
         with suppress(Exception):
             hss.stop()
         return None
-    return _HSSReader(hss, period_us, timestamp_us, blocks, assignments)
+    return _HSSReader(hss, period_us, timestamp_us, blocks, assignments, flags)
 
 
 @contextmanager
@@ -321,8 +346,8 @@ def open_sampler(probe_info: ProbeInfo, clock_hz: int, channels: tuple[Channel, 
         reader = _make_reader(session.target, channels, TransferFaultError,
                               deferred_transfers=probe_info.backend == "cmsis-dap")
 
-        def run(sink, stop):
-            record(sink, stop, reader)
+        def run(sink, stop, pause=None):
+            record(sink, stop, reader, pause)
 
         yield run
 

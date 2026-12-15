@@ -6,6 +6,7 @@ from tempfile import NamedTemporaryFile
 
 from .acquisition import MAX_CHANNELS, Channel
 from .firmware import FirmwareStamp
+from .theme import DEFAULT_THEME, THEME_KEYS
 
 
 @dataclass(frozen=True)
@@ -83,6 +84,32 @@ def load_firmware_stamp(path: Path) -> FirmwareStamp | None:
     return FirmwareStamp(mtime_ns, size, sha256)
 
 
+def load_theme(path: Path) -> str:
+    # 未配置或旧版本配置默认使用浅蓝白主题。
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return DEFAULT_THEME
+    if not isinstance(raw, dict):
+        return DEFAULT_THEME
+    theme = raw.get("theme")
+    if isinstance(theme, str) and theme in THEME_KEYS:
+        return theme
+    return DEFAULT_THEME
+
+
+def load_skip_delete_confirm(path: Path) -> bool:
+    # 默认删除历史数据前弹出确认；旧配置缺少该字段时保持确认行为。
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    value = raw.get("skip_delete_confirm")
+    return value if isinstance(value, bool) else False
+
+
 def load_rtt_settings(path: Path) -> RTTSettings:
     # RTT 选项存放在同一配置文件的 rtt 字段，旧配置没有该字段时使用默认值。
     try:
@@ -105,7 +132,8 @@ def load_rtt_settings(path: Path) -> RTTSettings:
 
 
 def save_settings(path: Path, channels: list[Channel], firmware: Path | None,
-                  rtt: RTTSettings | None = None, firmware_stamp: FirmwareStamp | None = None):
+                  rtt: RTTSettings | None = None, firmware_stamp: FirmwareStamp | None = None,
+                  theme: str | None = None, skip_delete_confirm: bool | None = None):
     # 同目录临时文件写完后再替换，写入失败时保留上一次完整的配置。
     pending = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
     pending_path = Path(pending.name)
@@ -119,6 +147,10 @@ def save_settings(path: Path, channels: list[Channel], firmware: Path | None,
                                           "sha256": firmware_stamp.sha256}
             if rtt is not None:
                 data["rtt"] = {"enabled": rtt.enabled, "address": rtt.address, "channel": rtt.channel}
+            if theme is not None and theme in THEME_KEYS:
+                data["theme"] = theme
+            if skip_delete_confirm is not None:
+                data["skip_delete_confirm"] = bool(skip_delete_confirm)
             json.dump(data, pending, ensure_ascii=False, indent=2)
             pending.write("\n")
         pending_path.replace(path)

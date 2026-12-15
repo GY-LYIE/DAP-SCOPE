@@ -53,7 +53,7 @@ def _raise_windows_sampling_priority():
 
 
 def _run_worker(probe: ProbeInfo, clock_hz: int, channels: tuple[Channel, ...], rate_hz: int | None, stop, outbox,
-                rtt: RTTConfig | None = None):
+                pause, rtt: RTTConfig | None = None):
     sink = _BatchSink(rate_hz, outbox)
     error = ""
     try:
@@ -66,7 +66,7 @@ def _run_worker(probe: ProbeInfo, clock_hz: int, channels: tuple[Channel, ...], 
                     if sys.platform == "win32" and rate_hz is not None and rate_hz >= HIGH_RATE_HZ:
                         _raise_windows_sampling_priority()
                     outbox.put(("connected", None), timeout=2)
-                    run(sink, stop)
+                    run(sink, stop, pause)
     except queue.Full:
         error = "界面未及时接收样本，传输队列已满，采样已停止。"
     except Exception as exc:
@@ -86,18 +86,30 @@ class SamplingProcess:
         self._capture = capture
         self._messages = messages
         self._stop = context.Event()
+        self._pause = context.Event()
         self._stop_at: float | None = None
         # 进程队列在后台发包。有界缓冲避免界面失去响应时内存无限增长。
         self._outbox = context.Queue(maxsize=128)
         self._process = context.Process(
             target=_run_worker,
-            args=(probe, clock_hz, capture.channels, capture.rate_hz, self._stop, self._outbox, rtt),
+            args=(probe, clock_hz, capture.channels, capture.rate_hz, self._stop, self._outbox, self._pause, rtt),
             name="DAP Scope 采样",
         )
 
     @property
     def stopping(self) -> bool:
         return self._stop_at is not None
+
+    @property
+    def paused(self) -> bool:
+        return self._pause.is_set()
+
+    def request_pause(self):
+        if not self.stopping:
+            self._pause.set()
+
+    def request_resume(self):
+        self._pause.clear()
 
     def start(self):
         try:

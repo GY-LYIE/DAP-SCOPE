@@ -97,14 +97,38 @@ class RTTReader:
                 f"单帧 {self._frame.size} 字节不小于 RTT 上行缓冲区大小 {stream.size} 字节，"
                 "请增大固件 RTT 缓冲区或减少通道。")
 
-    def run(self, sink, stop):
+    def run(self, sink, stop, pause=None):
         epoch = time.perf_counter_ns()
+        paused_total_ns = 0
+        paused_at = None
         pending = bytearray()
         frame_size = self._frame.size
         sequence = 0
         base_us = None
         last_abs_us = 0
         while not stop.is_set():
+            if pause is not None and pause.is_set():
+                if paused_at is None:
+                    paused_at = time.perf_counter_ns()
+                    flush = getattr(sink, "flush", None)
+                    if callable(flush):
+                        try:
+                            flush(wait=False)
+                        except TypeError:
+                            flush()
+                # 暂停期间继续清空上行缓冲并丢弃完整帧，避免目标 RTT 缓冲区溢出。
+                data = self.stream.read()
+                if data:
+                    pending.extend(data)
+                    count = len(pending) // frame_size
+                    if count:
+                        del pending[:count * frame_size]
+                else:
+                    time.sleep(0.001)
+                continue
+            if paused_at is not None:
+                paused_total_ns += time.perf_counter_ns() - paused_at
+                paused_at = None
             started = time.perf_counter_ns()
             data = self.stream.read()
             ended = time.perf_counter_ns()
@@ -117,7 +141,7 @@ class RTTReader:
             if not count:
                 time.sleep(0.001)
                 continue
-            now_us = (ended - epoch) // 1000
+            now_us = (ended - epoch - paused_total_ns) // 1000
             if base_us is None:
                 # RTT 没有逐样本目标时间戳，按本批帧数在到本次读取为止的时间间隔内均匀分布。
                 spacing = max(1, now_us // max(1, count))

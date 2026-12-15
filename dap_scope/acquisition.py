@@ -152,10 +152,9 @@ class Capture:
         labels = [f"{c.name} [{c.kind} @ 0x{c.address:08X}]" for c in self.channels]
         with open(path, "w", newline="", encoding="utf-8-sig") as output:
             writer = csv.writer(output)
-            writer.writerow(["sequence", "time_us", "read_us", "missed_before", "source", *labels])
+            writer.writerow(["sequence", "time_us", "source", *labels])
             for sample in rows:
-                writer.writerow([sample.sequence, sample.time_us, sample.read_us,
-                                 sample.missed_before, self.source, *sample.values])
+                writer.writerow([sample.sequence, sample.time_us, self.source, *sample.values])
 
 
 _CSV_CHANNEL = re.compile(r"^(.*?)\s*\[([A-Za-z0-9_]+)\s*@\s*0x([0-9A-Fa-f]+)\]\s*$")
@@ -260,7 +259,7 @@ def load_csv(path) -> Capture:
 
 
 def record(capture: SampleSink, stop,
-           read: Callable[[float], tuple[Value, ...]]):
+           read: Callable[[float], tuple[Value, ...]], pause=None):
     # 最大速率没有目标周期，每轮读取并写入后直接开始下一轮。
     rate_hz = capture.rate_hz
     period = round(1_000_000_000 / rate_hz) if rate_hz is not None else None
@@ -272,14 +271,48 @@ def record(capture: SampleSink, stop,
     previous_midpoint = None
     sequence = 0
     failures = 0
+
+    def wait_while_paused():
+        nonlocal epoch, deadline, previous_midpoint
+        flush = getattr(capture, "flush", None)
+        if callable(flush):
+            try:
+                flush(wait=False)
+            except TypeError:
+                flush()
+        paused_at = time.perf_counter_ns()
+        while pause.is_set() and not stop.is_set():
+            time.sleep(0.01)
+        if stop.is_set():
+            return True
+        paused_ns = time.perf_counter_ns() - paused_at
+        # 暂停时段不写入时间轴，恢复后不把停顿统计为漏点。
+        epoch += paused_ns
+        if period is not None:
+            deadline += paused_ns
+        elif previous_midpoint is not None:
+            previous_midpoint += paused_ns
+        return False
+
     while not stop.is_set():
+        if pause is not None and pause.is_set():
+            if wait_while_paused():
+                return
+            continue
         if period is not None:
             remaining_ns = deadline - time.perf_counter_ns()
             # 长等待可由停止事件唤醒，最后 20 ms 改用 Python 3.11+ 的高分辨率 sleep。
             if remaining_ns > 20_000_000:
-                if stop.wait((remaining_ns - 20_000_000) / 1_000_000_000):
+                while remaining_ns > 20_000_000 and not stop.is_set():
+                    if pause is not None and pause.is_set():
+                        break
+                    if stop.wait(min((remaining_ns - 20_000_000) / 1_000_000_000, 0.05)):
+                        return
+                    remaining_ns = deadline - time.perf_counter_ns()
+                if pause is not None and pause.is_set():
+                    continue
+                if stop.is_set():
                     return
-                remaining_ns = deadline - time.perf_counter_ns()
             sleep_ns = remaining_ns - spin_ns
             if sleep_ns > 0:
                 time.sleep(sleep_ns / 1_000_000_000)

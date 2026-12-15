@@ -5,12 +5,10 @@ from itertools import pairwise
 from tkinter import font as tk_font
 
 from .acquisition import Capture, Sample
+from .theme import FONT, Theme, get_theme
 from .waveform import Waveform
 
 
-INK = "#14263D"
-MUTED = "#50647A"
-BORDER = "#DCE5ED"
 # 以微秒记录每格时间，按 1／2／5 三档递进到长时间记录所需的范围。
 TIMEBASE_US = tuple(step * 10 ** power for power in range(11) for step in (1, 2, 5))
 DEFAULT_TIMEBASE_US = 100_000  # 每格默认 100 ms，实时观测从较短窗口开始。
@@ -99,8 +97,9 @@ def _clip_curve(points, lower, upper):
 
 
 class Timeline(tk.Canvas):
-    def __init__(self, parent, changed):
-        super().__init__(parent, bg="white", highlightthickness=0, cursor="crosshair")
+    def __init__(self, parent, changed, theme: Theme | None = None):
+        self.theme = theme or get_theme()
+        super().__init__(parent, bg=self.theme.canvas_bg, highlightthickness=0, cursor="crosshair")
         self.changed = changed
         self.capture: Capture | None = None
         self.channels = ()
@@ -141,6 +140,21 @@ class Timeline(tk.Canvas):
     def attach_scrollbars(self, time_scroll, value_scroll):
         self._time_scroll = time_scroll
         self._value_scroll = value_scroll
+
+    def apply_theme(self, theme: Theme):
+        if theme.key == self.theme.key:
+            return
+        self.theme = theme
+        self.configure(bg=theme.canvas_bg)
+        # 坐标、网格和游标缓存都带旧配色，清空后按新主题完整重绘。
+        self.delete("all")
+        self._items.clear()
+        self._seen_items.clear()
+        self._cursor_items.clear()
+        self._drawn = None
+        self._cursor_key = None
+        self._stack_changed = False
+        self.changed()
 
     def set_capture(self, capture: Capture):
         self.capture = capture
@@ -449,14 +463,17 @@ class Timeline(tk.Canvas):
         def x_at(us):
             return left + (us - self.start) * (right - left) / self.span
 
-        self._paint("plot", "rectangle", "background", left, top, right, bottom, fill="#F6FAFC", outline=BORDER)
-        self._paint("ruler", "rectangle", "background", left, bottom, right, height, fill="#F0F5F9", outline="")
+        theme = self.theme
+        self._paint("plot", "rectangle", "background", left, top, right, bottom,
+                    fill=theme.plot_bg, outline=theme.border)
+        self._paint("ruler", "rectangle", "background", left, bottom, right, height,
+                    fill=theme.ruler_bg, outline="")
         for slot, (value, text) in enumerate(ticks):
             y = y_at(value)
             self._paint(("ygrid", slot), "line", "scales", left, y, right, y,
-                        fill="#B9CBD9" if value == 0 else "#DCE8EF")
+                        fill=theme.zero_grid if value == 0 else theme.grid)
             self._paint(("ytick", slot), "text", "scales", left - 7, y,
-                        text=text, fill=MUTED, font=self._axis_font, anchor="e")
+                        text=text, fill=theme.tick_text, font=self._axis_font, anchor="e")
 
         time_scale, time_unit = _time_unit(self.timebase_us)
         # 每个主格划分为五小格，主刻度带时间单位，小刻度只画短线。
@@ -464,20 +481,20 @@ class Timeline(tk.Canvas):
         short_ticks = (index for index in _ruler_ticks(self.start, end, minor_step) if index % 5)
         for slot, index in enumerate(short_ticks):
             x = x_at(index * minor_step)
-            self._paint(("minor", slot), "line", "scales", x, bottom, x, bottom + 3, fill="#8CA3B5")
+            self._paint(("minor", slot), "line", "scales", x, bottom, x, bottom + 3, fill=theme.minor_tick)
         for slot, index in enumerate(_ruler_ticks(self.start, end, self.timebase_us)):
             tick = index * self.timebase_us
             x = x_at(tick)
-            self._paint(("xgrid", slot), "line", "scales", x, top, x, bottom, fill="#DCE8EF")
-            self._paint(("xtick", slot), "line", "scales", x, bottom, x, bottom + 5, fill=MUTED)
+            self._paint(("xgrid", slot), "line", "scales", x, top, x, bottom, fill=theme.grid)
+            self._paint(("xtick", slot), "line", "scales", x, bottom, x, bottom + 5, fill=theme.tick_text)
             value = tick // time_scale
             text = f"{value:+d} {time_unit}" if value else f"0 {time_unit}"
             # 轴线靠近右边时，较长的末端标签收进画布，避免被裁切。
             half = (self._axis_font.measure(text) + 2) / 2
             label_x = min(max(x, half), width - half)
             self._paint(("xtext", slot), "text", "scales", label_x, bottom + 7 + axis_line // 2,
-                        text=text, fill=MUTED, font=self._axis_font)
-        self._paint("axes", "line", "scales", left, top, left, bottom, right, bottom, fill="#9CB2C5")
+                        text=text, fill=theme.tick_text, font=self._axis_font)
+        self._paint("axes", "line", "scales", left, top, left, bottom, right, bottom, fill=theme.axis)
 
         for index, curve in enumerate(curves):
             if index in self.hidden:
@@ -509,11 +526,11 @@ class Timeline(tk.Canvas):
             else:
                 message = "当前时间范围内无有效样本" if bounds else "等待采样"
             item = self._paint("message", "text", "overlay", (left + right) / 2, (top + bottom) / 2,
-                               text=message, fill=MUTED, font=("Microsoft YaHei UI", 10))
+                               text=message, fill=theme.tick_text, font=(FONT, 10))
             # 保留空图网格，只在提示文字下方遮住网格线。
             x0, y0, x1, y1 = self.bbox(item)
             self._paint("message_bg", "rectangle", "message_bg",
-                        x0 - 5, y0 - 2, x1 + 5, y1 + 2, fill="#F6FAFC", outline="")
+                        x0 - 5, y0 - 2, x1 + 5, y1 + 2, fill=theme.plot_bg, outline="")
         self._finish_frame()
         self._draw_cursor()
 
@@ -551,9 +568,9 @@ class Timeline(tk.Canvas):
         if shown:
             # 固定游标用深色双像素线，悬停时保留位置供时间差对照。
             fixed_x = left + (shown.time_us - start) * pixels_per_us
-            paint("pinned", "line", fixed_x, top, fixed_x, bottom, fill=INK, width=2)
+            paint("pinned", "line", fixed_x, top, fixed_x, bottom, fill=self.theme.cursor_pinned, width=2)
         if hovered and hovered is not shown:
-            paint("hover", "line", x, top, x, bottom, fill=MUTED)
+            paint("hover", "line", x, top, x, bottom, fill=self.theme.muted)
         stamp = short_time(row.time_us)
         if pinned is not None and hovered is not None:
             diff = hovered.time_us - pinned.time_us
@@ -571,7 +588,7 @@ class Timeline(tk.Canvas):
         x1 = x0 + value_width
         stamp_x = min(max(left, x0), max(left, right - stamp_width))
         self._cursor_badge(paint, "time", stamp_x, stamp_x + stamp_width,
-                           top + height / 2 + 3, height, stamp, MUTED)
+                           top + height / 2 + 3, height, stamp, self.theme.muted)
 
         marks = []
         for index, value in enumerate(row.values):
@@ -596,10 +613,10 @@ class Timeline(tk.Canvas):
             color = COLORS[index % len(COLORS)]
             if y is not None:
                 paint(("leader", index), "line", x, y, x0 if on_right else x1, center, fill=color)
-                paint(("dot", index), "oval", x - 3, y - 3, x + 3, y + 3, fill=color, outline="white")
+                paint(("dot", index), "oval", x - 3, y - 3, x + 3, y + 3, fill=color, outline=self.theme.badge_bg)
             self._cursor_badge(paint, index, x0, x1, center, height, values[index], color)
 
     def _cursor_badge(self, paint, key, x0, x1, y, height, text, color):
         paint(("badge", key), "rectangle", x0, y - height / 2, x1, y + height / 2,
-              fill="white", outline=color, width=2)
-        paint(("readout", key), "text", x0 + 4, y, text=text, anchor="w", fill=INK, font=self._axis_font)
+              fill=self.theme.badge_bg, outline=color, width=2)
+        paint(("readout", key), "text", x0 + 4, y, text=text, anchor="w", fill=self.theme.ink, font=self._axis_font)

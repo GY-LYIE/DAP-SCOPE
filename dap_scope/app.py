@@ -17,15 +17,15 @@ from .firmware import find_symbol_address, firmware_stamp, load_symbols, relink_
 from .probe import ProbeInfo, list_probes
 from .rtt import RTTConfig
 from .sampling_process import SamplingProcess
-from .settings import (CAPTURE_DIR, CHANNEL_SETTINGS, RTTSettings, load_firmware_stamp, load_rtt_settings,
-                       load_settings, save_settings)
-from .timeline import BORDER, COLORS, INK, MUTED, TIMEBASE_US, Timeline, display_value, short_time, timebase_label
+from .settings import (CAPTURE_DIR, CHANNEL_SETTINGS, RTTSettings, load_firmware_stamp,
+                       load_rtt_settings, load_settings, load_skip_delete_confirm, load_theme,
+                       save_settings)
+from .theme import FONT, THEME_ROLES, THEMES, Theme, get_theme
+from .timeline import COLORS, TIMEBASE_US, Timeline, display_value, short_time, timebase_label
+from .widgets import (PARENT_BG, RoundedButton, RoundedPanel, checkbox_images, theme_widget,
+                      themed_frame)
 
 
-FONT = "Microsoft YaHei UI"
-PAGE = "#EDF3F7"
-NAVY = "#10263C"
-TEAL = "#00776C"
 FRAME_PERIOD_NS = round(1_000_000_000 / 60)  # 所有采样模式共用 60 fps 绘制节拍。
 MAX_SAMPLE_RATE_HZ = 5000  # 定速档位和手输频率的上限。
 SWD_CLOCK_MIN_MHZ, SWD_CLOCK_MAX_MHZ = 0.05, 20  # 采样和设备详情共用的 SWD 请求范围。
@@ -38,15 +38,17 @@ CHART_HELP = "Ctrl+滚轮 缩放时间  ·  Shift+滚轮 缩放数值  ·  拖�
 CHART_SHORT_HELP = "Ctrl+滚轮 横轴 · Shift+滚轮 纵轴"
 
 
-def panel(parent):
-    # 子控件获得焦点时 Tk 会用 highlightcolor 重绘外框，与 highlightbackground 保持一致。
-    return tk.Frame(parent, bg="white", highlightthickness=1,
-                    highlightbackground=BORDER, highlightcolor=BORDER)
-
-
-def label(parent, text="", size=10, color=INK, *, bold=False, **kwargs):
-    return tk.Label(parent, text=text, font=(FONT, size, "bold" if bold else "normal"),
-                    bg=parent.cget("bg"), fg=color, **kwargs)
+def label(parent, text="", size=10, color="ink", *, bold=False, **kwargs):
+    root = parent._root()
+    theme = getattr(root, "dap_theme", None) or get_theme()
+    role = color in THEME_ROLES
+    foreground = getattr(theme, color) if role else color
+    widget = tk.Label(parent, text=text, font=(FONT, size, "bold" if bold else "normal"),
+                      bg=parent.cget("bg"), fg=foreground, **kwargs)
+    roles = {"background": PARENT_BG}
+    if role:
+        roles["foreground"] = color
+    return theme_widget(widget, theme, **roles)
 
 
 class App:
@@ -55,8 +57,13 @@ class App:
         root.title("DAP Scope · SWD 变量采样")
         root.geometry("1220x820")
         root.minsize(1020, 725)
-        root.configure(bg=PAGE)
+        self.theme_key = load_theme(settings_path)
+        self.theme = get_theme(self.theme_key)
+        self.skip_delete_confirm = load_skip_delete_confirm(settings_path)
+        root.dap_theme = self.theme
+        root.configure(bg=self.theme.page)
         root.protocol("WM_DELETE_WINDOW", self.close)
+        self._settings_window = None
         self._style()
 
         self.probe_choice = tk.StringVar()
@@ -86,11 +93,14 @@ class App:
         self.capture: Capture | None = None
         self._capture_path: Path | None = None
         self.sampling: SamplingProcess | None = None
+        self.paused = False
         self.messages = queue.SimpleQueue()
         self.scanning = False
         # 详情与采样都需独占探针。采样统计关联发起该次采集的探针及 SWD 设定。
         self.reading_device = False
         self.device_info: DeviceDetails | None = None
+        # 暂停或采样占用探针时沿用上次读取成功的设备信息，避免界面被占位内容替换。
+        self._device_snapshot: DeviceDetails | None = None
         self._sampling_link = self._capture_link = None
         self.closing = False
         self._poll_timer = self._sample_timer = self._frame_timer = None
@@ -130,81 +140,119 @@ class App:
         self._request_frame()
 
     def _style(self):
+        theme = self.theme
         style = ttk.Style(self.root)
         style.theme_use("clam")
         self.root.option_add("*TCombobox*Listbox.font", (FONT, 10))
-        style.configure("TButton", font=(FONT, 9), padding=(10, 6), foreground=INK,
-                        background="#F3F7FB", bordercolor=BORDER, relief="flat")
-        style.map("TButton", background=[("active", "#E4EEF6"), ("disabled", "#F6F8FA")])
-        style.configure("Primary.TButton", background=TEAL, bordercolor=TEAL,
-                        foreground="white", font=(FONT, 10, "bold"), padding=(11, 7))
-        style.map("Primary.TButton", background=[("active", "#006357"), ("disabled", "#EDF4F3")],
-                  foreground=[("disabled", MUTED)])
-        # 「全选」按钮文字固定，通过高亮样式表示当前是否已全部勾选。
-        style.configure("Selected.TButton", background=TEAL, bordercolor=TEAL,
-                        foreground="white", font=(FONT, 9, "bold"), padding=(10, 6))
-        style.map("Selected.TButton", background=[("active", "#006357"), ("disabled", "#EDF4F3")],
-                  foreground=[("disabled", MUTED)])
+        self.root.option_add("*TCombobox*Listbox.background", theme.input_bg)
+        self.root.option_add("*TCombobox*Listbox.foreground", theme.ink)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", theme.select_bg)
+        self.root.option_add("*TCombobox*Listbox.selectForeground", theme.ink)
+        style.configure("TButton", font=(FONT, 9), padding=(10, 5), foreground=theme.button_fg,
+                        background=theme.button_bg, bordercolor=theme.button_border, relief="flat")
+        style.map("TButton", background=[("active", theme.button_hover), ("disabled", theme.button_disabled_bg)],
+                  foreground=[("disabled", theme.button_disabled_fg)])
+        style.configure("Primary.TButton", background=theme.accent, bordercolor=theme.accent,
+                        foreground=theme.on_accent, font=(FONT, 10, "bold"), padding=(12, 6))
+        style.map("Primary.TButton", background=[("active", theme.accent_active), ("disabled", theme.accent_disabled)],
+                  foreground=[("disabled", theme.accent_disabled_fg)])
+        # 「全选」按钮文字固定，通过切换态样式表示当前是否已全部勾选。
+        style.configure("Selected.TButton", background=theme.toggle_bg, bordercolor=theme.toggle_border,
+                        foreground=theme.toggle_fg, font=(FONT, 9), padding=(10, 5))
+        style.map("Selected.TButton", background=[("active", theme.toggle_hover), ("disabled", theme.button_disabled_bg)],
+                  foreground=[("disabled", theme.button_disabled_fg)])
         for name in ("TEntry", "TCombobox"):
-            style.configure(name, padding=(7, 5), foreground=INK, bordercolor=BORDER,
-                            fieldbackground="white", font=(FONT, 10))
-        style.map("TCombobox", fieldbackground=[("readonly", "white"), ("disabled", "#F4F6F8")],
-                  foreground=[("readonly", INK), ("disabled", MUTED)])
+            style.configure(name, padding=(7, 5), foreground=theme.ink, background=theme.input_bg,
+                            bordercolor=theme.input_border, fieldbackground=theme.input_bg,
+                            lightcolor=theme.input_bg, darkcolor=theme.input_bg, font=(FONT, 10))
+        style.configure("TCombobox", arrowcolor=theme.muted, arrowsize=11, padding=(8, 5))
+        style.map("TCombobox", fieldbackground=[("readonly", theme.input_bg), ("disabled", theme.input_disabled_bg)],
+                  foreground=[("readonly", theme.ink), ("disabled", theme.muted)])
         # clam 主题默认在获得焦点时把输入框和下拉框边框改为深蓝色，这里保持常态配色。
         for name in ("TEntry", "TSpinbox", "TCombobox"):
-            style.map(name, bordercolor=[("focus", BORDER)], lightcolor=[("focus", "#eeebe7")])
-        style.configure("Treeview", font=(FONT, 9), rowheight=24, foreground=INK,
-                        background="white", fieldbackground="white", bordercolor=BORDER)
-        style.configure("Treeview.Heading", font=(FONT, 9, "bold"), padding=(5, 5),
-                        foreground=INK, background="#EBF2F7")
-        style.map("Treeview", background=[("selected", "#DCEFEA")], foreground=[("selected", INK)])
-        # 标题栏用按钮外观呈现单选页签，并保留键盘焦点和选中状态。
-        style.layout("Header.TRadiobutton", style.layout("TButton"))
-        style.configure("Header.TRadiobutton", font=(FONT, 10, "bold"), padding=(14, 6),
-                        background=NAVY, foreground="#C1D9E7", bordercolor=NAVY,
-                        focuscolor="#A6E8D9", relief="flat")
-        style.map("Header.TRadiobutton", background=[("selected", "#234158"), ("active", "#1B364D")],
-                  foreground=[("selected", "#A6E8D9"), ("active", "white")],
-                  bordercolor=[("selected", "#3A6575")])
-        # 详情开关和白底工具栏共用配色。
-        style.configure("Device.TCheckbutton", background="white", foreground=INK, font=(FONT, 9))
-        style.map("Device.TCheckbutton", background=[("active", "white")])
+            style.map(name, bordercolor=[("focus", theme.input_border)],
+                      lightcolor=[("focus", theme.input_focus_light)])
+        # 表格统一为现代扁平样式：白底无竖向网格线，表头浅灰蓝底、无单元格边框，行高放宽。
+        style.configure("Treeview", font=(FONT, 9), rowheight=26, foreground=theme.ink,
+                        background=theme.card, fieldbackground=theme.card,
+                        bordercolor=theme.border, lightcolor=theme.card, darkcolor=theme.card,
+                        borderwidth=0, relief="flat")
+        style.configure("Treeview.Heading", font=(FONT, 9, "bold"), padding=(9, 7),
+                        foreground=theme.muted, background=theme.heading_bg,
+                        bordercolor=theme.heading_bg, lightcolor=theme.heading_bg,
+                        darkcolor=theme.heading_bg, borderwidth=0, relief="flat")
+        style.map("Treeview", background=[("selected", theme.select_bg)], foreground=[("selected", theme.ink)])
+        style.map("Treeview.Heading", background=[("active", theme.heading_bg), ("pressed", theme.heading_bg)])
+        # 详情开关和设置开关改用自绘对勾图标，未选中为浅色空框、选中为强调色实底白勾。
+        checkbox_element = "DapCheck.TCheckbutton.indicator"
+        images = checkbox_images(self.root, theme, getattr(self.root, "_dap_checkbox_images", None))
+        self.root._dap_checkbox_images = images
+        if checkbox_element not in style.element_names():
+            style.element_create(checkbox_element, "image", images[0], ("selected", images[1]))
+        checkbox_layout = [
+            ("Checkbutton.padding", {"sticky": "nswe", "children": [
+                (checkbox_element, {"side": "left", "sticky": ""}),
+                ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
+                    ("Checkbutton.label", {"sticky": "nswe"})]}),
+            ]}),
+        ]
+        style.layout("Device.TCheckbutton", checkbox_layout)
+        style.layout("Settings.TCheckbutton", checkbox_layout)
+        style.configure("Device.TCheckbutton", background=theme.card, foreground=theme.ink, font=(FONT, 9))
+        style.map("Device.TCheckbutton", background=[("active", theme.card)])
+        style.configure("Settings.TCheckbutton", background=theme.card, foreground=theme.ink, font=(FONT, 10))
+        style.map("Settings.TCheckbutton", background=[("active", theme.card)])
+        # 设备详情表头背景直接铺到边框，去掉 ttk 默认字段边框和留白。
+        detail_layout = [("Treeview.treearea", {"sticky": "nswe"})]
+        style.layout("DeviceOverview.Treeview", detail_layout)
+        style.layout("DeviceDetailed.Treeview", detail_layout)
         # 默认页恢复第一版字段后用 20 像素行高，在最小窗口也能完整显示。
         style.configure("DeviceOverview.Treeview", rowheight=20)
+        style.configure("DeviceDetailed.Treeview", rowheight=26)
         # 通道、时间线、样本表与固件选择器共用原时间线的细滚动条样式。
         for direction in ("Horizontal", "Vertical"):
             name = f"{direction}.TScrollbar"
-            style.configure(name, arrowsize=9, gripcount=0, relief="flat", background="#AEC1D1",
-                            troughcolor="#EDF3F7", bordercolor=BORDER, lightcolor="#AEC1D1",
-                            darkcolor="#AEC1D1", arrowcolor=MUTED)
-            style.map(name, background=[("pressed", "#829DB2"), ("active", "#96AFC2")])
+            style.configure(name, arrowsize=9, gripcount=0, relief="flat", background=theme.scroll_bg,
+                            troughcolor=theme.scroll_trough, bordercolor=theme.scroll_border,
+                            lightcolor=theme.scroll_bg, darkcolor=theme.scroll_bg, arrowcolor=theme.scroll_arrow)
+            style.map(name, background=[("pressed", theme.scroll_pressed), ("active", theme.scroll_active)])
 
     def _layout(self):
-        banner = tk.Frame(self.root, bg=NAVY)
+        theme = self.theme
+        # 标题栏改为与内容一致的圆角卡片，浅色主题白底、经典主题保留深色底。
+        header_wrap = themed_frame(self.root, theme, "page")
+        header_wrap.pack(fill="x", padx=15, pady=(12, 0))
+        banner = RoundedPanel(header_wrap, theme, radius=10, fill="banner_bg", outline="border")
         banner.pack(fill="x")
-        label(banner, "DAP Scope", 22, "white", bold=True).pack(side="left", padx=(22, 13), pady=10)
-        label(banner, color="#A6E8D9", bold=True, textvariable=self.status).pack(side="right", padx=23)
+        label(banner, "DAP Scope", 20, "banner_fg", bold=True).pack(side="left", padx=(18, 15), pady=9)
+        self.settings_button = RoundedButton(banner, text="设置", theme=theme, style="Header.Outline.TButton",
+                                             takefocus=0, command=self.open_settings)
+        self.settings_button.pack(side="right", padx=(0, 16), pady=8)
+        label(banner, color="banner_status", bold=True, textvariable=self.status).pack(side="right", padx=(0, 14))
         # 页签放在标题与状态之间，完全使用现有标题栏高度。
-        navigation = tk.Frame(banner, bg=NAVY)
-        navigation.pack(side="left", padx=(22, 0))
+        navigation = themed_frame(banner, theme, "banner_bg")
+        navigation.pack(side="left", padx=(15, 0))
         self._page = tk.StringVar(value="scope")
+        self._nav_buttons = {}
         for value, title in (("scope", "变量采样"), ("history", "曲线重绘"), ("device", "设备详情")):
-            ttk.Radiobutton(navigation, text=title, value=value, variable=self._page,
-                            style="Header.TRadiobutton", takefocus=0,
-                            command=self._switch_page).pack(side="left", padx=(0, 4))
+            button = RoundedButton(navigation, text=title, style="Header.TButton", theme=theme,
+                                   takefocus=0, command=lambda page=value: self._switch_page_to(page))
+            button.pack(side="left", padx=(0, 4))
+            self._nav_buttons[value] = button
+        self._update_nav_buttons()
 
-        outer = tk.Frame(self.root, bg=PAGE)
+        outer = themed_frame(self.root, theme, "page")
         outer.pack(fill="both", expand=True, padx=15, pady=(13, 8))
         outer.columnconfigure(1, weight=1)
         outer.rowconfigure(0, weight=1)
-        sidebar = self.sidebar = tk.Frame(outer, bg=PAGE, width=267)
+        sidebar = self.sidebar = themed_frame(outer, theme, "page", width=267)
         sidebar.grid(row=0, column=0, sticky="ns", padx=(0, 12))
         sidebar.pack_propagate(False)
         # 两页共用原工作区单元格，隐藏页不参与布局，已有波形和样本也不必重建。
-        self.scope_page = tk.Frame(outer, bg=PAGE)
+        self.scope_page = themed_frame(outer, theme, "page")
         self.scope_page.grid(row=0, column=1, sticky="nsew")
-        self.history_tab = tk.Frame(outer, bg=PAGE)
-        self.device_tab = tk.Frame(outer, bg=PAGE)
+        self.history_tab = themed_frame(outer, theme, "page")
+        self.device_tab = themed_frame(outer, theme, "page")
         self._connection(sidebar)
         self._channels(sidebar)
         self._charts(self.scope_page)
@@ -212,12 +260,22 @@ class App:
         self._device_layout()
         for shortcut in ("<Control-Tab>", "<Control-Shift-Tab>"):
             self.root.bind(shortcut, self._cycle_page)
-        footer = tk.Frame(self.root, bg=PAGE)
+        footer = themed_frame(self.root, theme, "page")
         footer.pack(fill="x", padx=18, pady=(0, 8))
-        label(footer, color=MUTED, textvariable=self.detail, anchor="w").pack(fill="x")
+        label(footer, color="muted", textvariable=self.detail, anchor="w").pack(fill="x")
+
+    def _switch_page_to(self, page):
+        self._page.set(page)
+        self._switch_page()
+
+    def _update_nav_buttons(self):
+        page = self._page.get()
+        for value, button in getattr(self, "_nav_buttons", {}).items():
+            button.configure(style="Header.Selected.TButton" if value == page else "Header.TButton")
 
     def _switch_page(self):
         page = self._page.get()
+        self._update_nav_buttons()
         for name, frame in (("scope", self.scope_page), ("history", self.history_tab), ("device", self.device_tab)):
             if name == page:
                 frame.grid(row=0, column=1, sticky="nsew")
@@ -241,15 +299,19 @@ class App:
         self._switch_page()
         return "break"
 
+    def _panel(self, parent):
+        return RoundedPanel(parent, self.theme)
+
     def _connection(self, sidebar):
-        card = panel(sidebar)
+        theme = self.theme
+        card = self._panel(sidebar)
         card.pack(fill="x")
-        content = tk.Frame(card, bg="white")
+        content = themed_frame(card, theme, "card")
         content.pack(fill="x", padx=12, pady=11)
-        content.columnconfigure(0, weight=1)
-        content.columnconfigure(1, weight=1)
+        content.columnconfigure(0, weight=1, uniform="connection_columns")
+        content.columnconfigure(1, weight=1, uniform="connection_columns")
         # 标题行右侧直接放置读取方式，避免再占一整行，让通道列表获得更多高度。
-        header = tk.Frame(content, bg="white")
+        header = themed_frame(content, theme, "card")
         header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         label(header, "采样设置", 12, bold=True).pack(side="left")
         self.mode_combo = ttk.Combobox(header, textvariable=self.mode, values=("变量采样", RTT_MODE),
@@ -258,87 +320,93 @@ class App:
         self.mode_combo.bind("<<ComboboxSelected>>", self._mode_selected)
         # ttk 下拉选中后会把整段文字留在选中状态，统一由类绑定清除高亮。
         self.root.bind_class("TCombobox", "<<ComboboxSelected>>", self._clear_combo_selection, add="+")
-        label(header, "读取方式", 9, MUTED).pack(side="right", padx=(0, 5))
+        label(header, "读取方式", 9, "muted").pack(side="right", padx=(0, 5))
         # 探针选择与扫描同行排列，使用内联标签压缩纵向空间。
-        probe_row = tk.Frame(content, bg="white")
+        probe_row = themed_frame(content, theme, "card")
         probe_row.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
-        label(probe_row, "探针", 9, MUTED).pack(side="left", padx=(0, 6))
+        label(probe_row, "探针", 9, "muted").pack(side="left", padx=(0, 6))
         self.probe_combo = ttk.Combobox(probe_row, textvariable=self.probe_choice, width=12, font=(FONT, 9))
         self.probe_combo.pack(side="left", fill="x", expand=True)
         self.probe_combo.bind("<<ComboboxSelected>>", self._probe_selected)
-        self.scan_button = ttk.Button(probe_row, text="扫描", takefocus=0, command=self.scan)
+        self.scan_button = RoundedButton(probe_row, text="扫描", theme=theme, style="TButton",
+                                         takefocus=0, command=self.scan)
         self.scan_button.pack(side="left", padx=(6, 0))
         # 变量采样与 RTT 各用两行紧凑表单，交换时侧栏高度保持一致。
-        self.variable_fields = tk.Frame(content, bg="white")
+        self.variable_fields = themed_frame(content, theme, "card")
         self.variable_fields.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         self.variable_fields.columnconfigure(1, weight=1)
-        label(self.variable_fields, "采样频率 (Hz)", 9, MUTED).grid(
+        label(self.variable_fields, "采样频率 (Hz)", 9, "muted").grid(
             row=0, column=0, sticky="w", padx=(0, 6), pady=(0, 4))
         # 频率栏以 Hz 显示每隔 1 kHz 的定速档位，同时支持手输和最大速率。
         rate_options = tuple(str(hz) for hz in range(1000, MAX_SAMPLE_RATE_HZ + 1, 1000)) + (MAX_RATE_OPTION,)
         self.rate_combo = ttk.Combobox(self.variable_fields, textvariable=self.rate, values=rate_options,
                                        width=8, font=(FONT, 10))
         self.rate_combo.grid(row=0, column=1, sticky="ew", pady=(0, 4))
-        label(self.variable_fields, "SWD 时钟 (MHz)", 9, MUTED).grid(row=1, column=0, sticky="w", padx=(0, 6))
+        label(self.variable_fields, "SWD 时钟 (MHz)", 9, "muted").grid(row=1, column=0, sticky="w", padx=(0, 6))
         self.clock_entry = ttk.Entry(self.variable_fields, textvariable=self.clock, width=8, font=(FONT, 10))
         self.clock_entry.grid(row=1, column=1, sticky="ew")
-        self.rtt_frame = tk.Frame(content, bg="white")
+        self.rtt_frame = themed_frame(content, theme, "card")
         self.rtt_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 6))
-        rtt_address_row = tk.Frame(self.rtt_frame, bg="white")
+        rtt_address_row = themed_frame(self.rtt_frame, theme, "card")
         rtt_address_row.pack(fill="x", pady=(0, 4))
-        label(rtt_address_row, "RTT 地址（留空自动）", 9, MUTED).pack(side="left", padx=(0, 4))
+        label(rtt_address_row, "RTT 地址（留空自动）", 9, "muted").pack(side="left", padx=(0, 4))
         self.rtt_address_entry = ttk.Entry(rtt_address_row, textvariable=self.rtt_address, font=(FONT, 10))
         self.rtt_address_entry.pack(side="left", fill="x", expand=True)
-        rtt_channel_row = tk.Frame(self.rtt_frame, bg="white")
+        rtt_channel_row = themed_frame(self.rtt_frame, theme, "card")
         rtt_channel_row.pack(fill="x")
-        label(rtt_channel_row, "通道", 9, MUTED).pack(side="left", padx=(0, 5))
+        label(rtt_channel_row, "通道", 9, "muted").pack(side="left", padx=(0, 5))
         self.rtt_channel_spin = ttk.Spinbox(rtt_channel_row, from_=0, to=15, textvariable=self.rtt_channel,
                                             width=3, font=(FONT, 10))
         self.rtt_channel_spin.pack(side="left")
-        label(rtt_channel_row, "SWD MHz", 9, MUTED).pack(side="left", padx=(8, 5))
+        label(rtt_channel_row, "SWD MHz", 9, "muted").pack(side="left", padx=(8, 5))
         self.rtt_clock_entry = ttk.Entry(rtt_channel_row, textvariable=self.clock, width=4, font=(FONT, 10))
         self.rtt_clock_entry.pack(side="left", fill="x", expand=True)
         self.rtt_frame.grid_remove()
-        self.start_button = ttk.Button(content, text="开始采样", style="Primary.TButton",
-                                       takefocus=0, command=self.start)
-        self.start_button.grid(row=3, column=0, sticky="ew")
-        self.stop_button = ttk.Button(content, text="停止", takefocus=0, command=self.stop)
-        self.stop_button.grid(row=3, column=1, sticky="ew", padx=(7, 0))
+        self.start_button = RoundedButton(content, text="开始", style="Primary.TButton", theme=theme,
+                                          takefocus=0, command=self._toggle_sampling)
+        self.start_button.grid(row=3, column=0, sticky="nsew", padx=(0, 3))
+        self.pause_button = RoundedButton(content, text="暂停", theme=theme, takefocus=0, command=self._toggle_pause)
+        self.pause_button.grid(row=3, column=1, sticky="nsew", padx=(3, 0))
         for widget in (self.rtt_address_entry, self.rtt_channel_spin):
             widget.bind("<FocusOut>", lambda _event: self._persist_rtt_settings())
         self._apply_rtt_visibility()
 
     def _channels(self, sidebar):
-        card = panel(sidebar)
+        theme = self.theme
+        card = self._panel(sidebar)
         card.pack(fill="both", expand=True, pady=(12, 0))
-        content = tk.Frame(card, bg="white")
+        content = themed_frame(card, theme, "card")
         content.pack(fill="both", expand=True, padx=12, pady=11)
-        top = tk.Frame(content, bg="white")
+        top = themed_frame(content, theme, "card")
         top.pack(fill="x", pady=(0, 8))
         label(top, "通道", 12, bold=True).pack(side="left")
-        self.channel_count = label(top, color=MUTED, size=9)
+        self.channel_count = label(top, color="muted", size=9)
         self.channel_count.pack(side="left", padx=(6, 0))
-        self.channel_select_button = ttk.Button(top, text="全选", width=7, style="TButton",
-                                                state="disabled", takefocus=0,
-                                                command=self._toggle_all_channels)
+        self.channel_select_button = RoundedButton(top, text="全选", width=7, style="TButton", theme=theme,
+                                                   state="disabled", takefocus=0,
+                                                   command=self._toggle_all_channels)
         self.channel_select_button.pack(side="right")
-        actions = tk.Frame(content, bg="white")
+        actions = themed_frame(content, theme, "card")
         actions.pack(side="bottom", fill="x", pady=(7, 0))
         # 常用的添加操作复用上次固件，更换固件有单独入口。
-        self.firmware_button = ttk.Button(actions, text="添加变量", takefocus=0, command=self.import_symbols)
-        self.firmware_button.pack(side="left", fill="x", expand=True)
-        self.change_firmware_button = ttk.Button(actions, text="更换固件…", takefocus=0,
-                                                 command=lambda: self.import_symbols(change=True))
-        self.change_firmware_button.pack(side="right", padx=(5, 0))
+        actions.columnconfigure(0, weight=1, uniform="channel_actions")
+        actions.columnconfigure(1, weight=1, uniform="channel_actions")
+        self.firmware_button = RoundedButton(actions, text="添加变量", theme=theme, takefocus=0,
+                                             command=self.import_symbols)
+        self.firmware_button.grid(row=0, column=0, sticky="ew")
+        self.change_firmware_button = RoundedButton(actions, text="更换固件", theme=theme, takefocus=0,
+                                                    command=lambda: self.import_symbols(change=True))
+        self.change_firmware_button.grid(row=0, column=1, sticky="ew", padx=(6, 0))
         # 小窗口也能滚动查看已配置的全部通道，底部添加按钮保持可见。
-        list_panel = tk.Frame(content, bg="white")
+        list_panel = themed_frame(content, theme, "card")
         list_panel.pack(fill="both", expand=True, pady=(0, 7))
-        self.channel_canvas = tk.Canvas(list_panel, bg="white", highlightthickness=0)
+        self.channel_canvas = theme_widget(tk.Canvas(list_panel, bg=theme.card, highlightthickness=0),
+                                           theme, background="card")
         scroll = ttk.Scrollbar(list_panel, orient="vertical", command=self.channel_canvas.yview)
         self.channel_canvas.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y", padx=(3, 0))
         self.channel_canvas.pack(side="left", fill="both", expand=True)
-        self.channel_rows = tk.Frame(self.channel_canvas, bg="white")
+        self.channel_rows = themed_frame(self.channel_canvas, theme, "card")
         rows = self.channel_canvas.create_window((0, 0), window=self.channel_rows, anchor="nw")
         self.channel_rows.bind("<Configure>", lambda _event: self._update_canvas_scrollregion(
             self.channel_canvas, self.channel_rows))
@@ -370,16 +438,17 @@ class App:
         return "break"
 
     def _charts(self, workspace):
-        chart = panel(workspace)
+        theme = self.theme
+        chart = self._panel(workspace)
         chart.pack(fill="both", expand=True)
-        toolbar = tk.Frame(chart, bg="white")
-        toolbar.pack(fill="x", padx=10, pady=(5, 2))
+        toolbar = themed_frame(chart, theme, "card")
+        toolbar.pack(fill="x", padx=12, pady=(8, 2))
         label(toolbar, "时间线", 13, bold=True).pack(side="left")
-        graph = tk.Frame(chart, bg="white")
-        graph.pack(fill="both", expand=True, padx=4, pady=(0, 5))
+        graph = themed_frame(chart, theme, "card")
+        graph.pack(fill="both", expand=True, padx=12, pady=(0, 10))
         graph.columnconfigure(0, weight=1)
         graph.rowconfigure(0, weight=1)
-        self.timeline = Timeline(graph, self._request_frame)
+        self.timeline = Timeline(graph, self._request_frame, theme)
         self.timeline.grid(row=0, column=0, sticky="nsew")
         # 两个原生滑块分别对应绘图区的横轴和纵轴。
         time_scroll = ttk.Scrollbar(graph, orient="horizontal", command=self.timeline.scroll_x)
@@ -388,8 +457,8 @@ class App:
         value_scroll.grid(row=0, column=1, sticky="ns")
         self.timeline.attach_scrollbars(time_scroll, value_scroll)
         for title, steps in (("+", 1), ("−", -1)):
-            button = ttk.Button(toolbar, text=title, takefocus=0,
-                                command=lambda step=steps: self.timeline.zoom_x(step), width=3)
+            button = RoundedButton(toolbar, text=title, theme=theme, takefocus=0, width=3,
+                                   command=lambda step=steps: self.timeline.zoom_x(step))
             button.pack(side="right", padx=(5, 0))
         # 每个档位表示相邻主刻度之间的时间，与滚轮及加减按钮使用同一时基。
         self.timebase_combo = ttk.Combobox(toolbar, values=tuple(map(timebase_label, TIMEBASE_US)),
@@ -401,28 +470,28 @@ class App:
         # 纵轴自动量程和横轴全段各有入口，按钮用文字宽度以给窄窗口腾出空间。
         for title, action in (("跟随最新", self._follow_latest), ("适应纵轴", self.timeline.fit_y),
                               ("适应横轴", self.timeline.fit_x)):
-            button = ttk.Button(toolbar, text=title, takefocus=0, command=action)
+            button = RoundedButton(toolbar, text=title, theme=theme, takefocus=0, command=action)
             button.pack(side="right", padx=(5, 0))
         # 操作提示与游标读数移到标题旁，腾出此前底部提示占用的绘图高度。
-        self.chart_note = label(toolbar, CHART_HELP, 9, MUTED, anchor="w")
+        self.chart_note = label(toolbar, CHART_HELP, 9, "muted", anchor="w")
         self.chart_note.pack(side="left", fill="x", expand=True, padx=(9, 4))
         self._chart_help_width = tk_font.Font(font=self.chart_note.cget("font")).measure(CHART_HELP) + 4
 
-        samples = panel(workspace)
+        samples = self._panel(workspace)
         samples.pack(fill="x", pady=(12, 0))
-        header = tk.Frame(samples, bg="white")
+        header = themed_frame(samples, theme, "card")
         header.pack(fill="x", padx=12, pady=(7, 5))
         label(header, "样本", 12, bold=True).pack(side="left")
-        self.metrics = label(header, size=9, color=MUTED)
+        self.metrics = label(header, size=9, color="muted")
         self.metrics.pack(side="left", padx=10)
-        self.save_as_button = ttk.Button(header, text="另存为", takefocus=0,
-                                         command=self.save_csv_as, state="disabled")
+        self.save_as_button = RoundedButton(header, text="另存为", theme=theme, takefocus=0,
+                                            command=self.save_csv_as, state="disabled")
         self.save_as_button.pack(side="right")
-        self.save_button = ttk.Button(header, text="保存", takefocus=0,
-                                      command=self.save_csv, state="disabled")
+        self.save_button = RoundedButton(header, text="保存", theme=theme, takefocus=0,
+                                         command=self.save_csv, state="disabled")
         self.save_button.pack(side="right", padx=(0, 5))
-        table_frame = tk.Frame(samples, bg="white")
-        table_frame.pack(fill="x", padx=12, pady=(0, 7))
+        table_frame = themed_frame(samples, theme, "card")
+        table_frame.pack(fill="x", padx=12, pady=(7, 11))
         table_frame.columnconfigure(0, weight=1)
         self.table = ttk.Treeview(table_frame, show="headings", selectmode="browse", height=SAMPLE_ROWS)
         self.table.grid(row=0, column=0, sticky="ew")
@@ -438,54 +507,67 @@ class App:
         self._table_columns(())
 
     def _history_layout(self):
+        theme = self.theme
         self.history_tab.columnconfigure(1, weight=1)
         self.history_tab.rowconfigure(0, weight=1)
-        sidebar = tk.Frame(self.history_tab, bg=PAGE, width=267)
+        sidebar = themed_frame(self.history_tab, theme, "page", width=267)
         sidebar.grid(row=0, column=0, sticky="ns", padx=(0, 12))
         sidebar.pack_propagate(False)
-        card = panel(sidebar)
+        card = self._panel(sidebar)
         card.pack(fill="both", expand=True)
-        content = tk.Frame(card, bg="white")
+        content = themed_frame(card, theme, "card")
         content.pack(fill="both", expand=True, padx=12, pady=11)
         content.grid_columnconfigure(0, weight=1)
         content.grid_rowconfigure(1, weight=1, uniform="history_split")
         content.grid_rowconfigure(3, weight=1, uniform="history_split")
-        label(content, "历史数据", 12, bold=True).grid(row=0, column=0, sticky="w", pady=(0, 8))
-        actions = tk.Frame(content, bg="white")
+        files_header = themed_frame(content, theme, "card")
+        files_header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        label(files_header, "历史数据", 12, bold=True).pack(side="left")
+        self.history_delete_button = RoundedButton(files_header, text="删除", theme=theme,
+                                                   state="disabled", takefocus=0,
+                                                   command=self._delete_history_csv)
+        self.history_delete_button.pack(side="right")
+        actions = themed_frame(content, theme, "card")
         actions.grid(row=4, column=0, sticky="ew", pady=(7, 0))
-        ttk.Button(actions, text="导入 CSV…", takefocus=0,
-                   command=self._import_history_csv).pack(side="left", fill="x", expand=True)
-        ttk.Button(actions, text="打开文件夹", takefocus=0,
-                   command=self._open_history_dir).pack(side="right", padx=(5, 0))
-        list_frame = tk.Frame(content, bg="white")
+        actions.columnconfigure(0, weight=1, uniform="history_actions")
+        actions.columnconfigure(1, weight=1, uniform="history_actions")
+        RoundedButton(actions, text="导入 CSV", theme=theme, takefocus=0,
+                      command=self._import_history_csv).grid(row=0, column=0, sticky="ew")
+        RoundedButton(actions, text="打开文件夹", theme=theme, takefocus=0,
+                      command=self._open_history_dir).grid(row=0, column=1, sticky="ew", padx=(6, 0))
+        list_frame = themed_frame(content, theme, "card")
         list_frame.grid(row=1, column=0, sticky="nsew")
         self.history_list = tk.Listbox(list_frame, font=(FONT, 9), activestyle="none",
                                        relief="flat", highlightthickness=1,
-                                       highlightbackground=BORDER, highlightcolor=BORDER,
-                                       selectbackground="#DCEFEA",
-                                       selectforeground=INK, bg="white", fg=INK,
+                                       highlightbackground=theme.border, highlightcolor=theme.border,
+                                       selectbackground=theme.select_bg,
+                                       selectforeground=theme.ink, bg=theme.input_bg, fg=theme.ink,
                                        exportselection=False)
+        theme_widget(self.history_list, theme, background="input_bg", foreground="ink",
+                     selectbackground="select_bg", selectforeground="ink",
+                     highlightbackground="border", highlightcolor="border")
         scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.history_list.yview)
         self.history_list.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         self.history_list.pack(side="left", fill="both", expand=True)
         self.history_list.bind("<<ListboxSelect>>", self._history_selected)
-        vars_header = tk.Frame(content, bg="white")
+        vars_header = themed_frame(content, theme, "card")
         vars_header.grid(row=2, column=0, sticky="ew", pady=(8, 2))
-        label(vars_header, "变量", 9, MUTED, anchor="w").pack(side="left")
-        self.history_select_button = ttk.Button(vars_header, text="全选", width=7, style="TButton",
-                                                state="disabled", takefocus=0,
-                                                command=self._toggle_all_history_variables)
+        label(vars_header, "变量", 9, "muted", anchor="w").pack(side="left")
+        self.history_select_button = RoundedButton(vars_header, text="全选", width=7, style="TButton",
+                                                   theme=theme, state="disabled", takefocus=0,
+                                                   command=self._toggle_all_history_variables)
         self.history_select_button.pack(side="right")
-        vars_panel = tk.Frame(content, bg="white", highlightthickness=1,
-                              highlightbackground=BORDER, highlightcolor=BORDER)
+        vars_panel = themed_frame(content, theme, "card", highlight="border")
         vars_panel.grid(row=3, column=0, sticky="nsew")
-        self.history_vars_canvas = tk.Canvas(vars_panel, bg="white", highlightthickness=0, height=120)
+        self.history_vars_canvas = theme_widget(
+            tk.Canvas(vars_panel, bg=theme.card, highlightthickness=0, height=120),
+            theme, background="card")
         vars_scroll = ttk.Scrollbar(vars_panel, orient="vertical", command=self.history_vars_canvas.yview)
         self.history_vars_canvas.configure(yscrollcommand=vars_scroll.set)
         vars_scroll.pack(side="right", fill="y")
         self.history_vars_canvas.pack(side="left", fill="both", expand=True)
-        self.history_vars_rows = tk.Frame(self.history_vars_canvas, bg="white")
+        self.history_vars_rows = themed_frame(self.history_vars_canvas, theme, "card")
         vars_window = self.history_vars_canvas.create_window((0, 0), window=self.history_vars_rows, anchor="nw")
         self.history_vars_rows.bind("<Configure>", lambda _event: self._update_canvas_scrollregion(
             self.history_vars_canvas, self.history_vars_rows))
@@ -493,18 +575,18 @@ class App:
             self.history_vars_canvas, vars_window, self.history_vars_rows, event))
         self.history_vars_canvas.bind("<MouseWheel>", self._scroll_history_vars)
 
-        workspace = tk.Frame(self.history_tab, bg=PAGE)
+        workspace = themed_frame(self.history_tab, theme, "page")
         workspace.grid(row=0, column=1, sticky="nsew")
-        chart = panel(workspace)
+        chart = self._panel(workspace)
         chart.pack(fill="both", expand=True)
-        toolbar = tk.Frame(chart, bg="white")
-        toolbar.pack(fill="x", padx=10, pady=(5, 2))
+        toolbar = themed_frame(chart, theme, "card")
+        toolbar.pack(fill="x", padx=12, pady=(8, 2))
         label(toolbar, "时间线", 13, bold=True).pack(side="left")
-        graph = tk.Frame(chart, bg="white")
-        graph.pack(fill="both", expand=True, padx=4, pady=(0, 5))
+        graph = themed_frame(chart, theme, "card")
+        graph.pack(fill="both", expand=True, padx=12, pady=(0, 10))
         graph.columnconfigure(0, weight=1)
         graph.rowconfigure(0, weight=1)
-        self.history_timeline = Timeline(graph, self._request_frame)
+        self.history_timeline = Timeline(graph, self._request_frame, theme)
         self.history_timeline.grid(row=0, column=0, sticky="nsew")
         time_scroll = ttk.Scrollbar(graph, orient="horizontal", command=self.history_timeline.scroll_x)
         time_scroll.grid(row=1, column=0, sticky="ew")
@@ -512,8 +594,9 @@ class App:
         value_scroll.grid(row=0, column=1, sticky="ns")
         self.history_timeline.attach_scrollbars(time_scroll, value_scroll)
         for title, steps in (("+", 1), ("−", -1)):
-            ttk.Button(toolbar, text=title, width=3, takefocus=0,
-                       command=lambda step=steps: self.history_timeline.zoom_x(step)).pack(side="right", padx=(5, 0))
+            RoundedButton(toolbar, text=title, width=3, theme=theme, takefocus=0,
+                          command=lambda step=steps: self.history_timeline.zoom_x(step)).pack(
+                side="right", padx=(5, 0))
         self.history_timebase_combo = ttk.Combobox(
             toolbar, values=tuple(map(timebase_label, TIMEBASE_US)), state="readonly",
             width=12, height=14, font=(FONT, 9))
@@ -524,20 +607,21 @@ class App:
         for title, action in (("跟随最新", self.history_timeline.set_follow),
                               ("适应纵轴", self.history_timeline.fit_y),
                               ("适应横轴", self.history_timeline.fit_x)):
-            ttk.Button(toolbar, text=title, takefocus=0, command=action).pack(side="right", padx=(5, 0))
-        self.history_note = label(toolbar, CHART_HELP, 9, MUTED, anchor="w")
+            RoundedButton(toolbar, text=title, theme=theme, takefocus=0, command=action).pack(
+                side="right", padx=(5, 0))
+        self.history_note = label(toolbar, CHART_HELP, 9, "muted", anchor="w")
         self.history_note.pack(side="left", fill="x", expand=True, padx=(9, 4))
         self._history_help_width = tk_font.Font(font=self.history_note.cget("font")).measure(CHART_HELP) + 4
 
-        samples = panel(workspace)
+        samples = self._panel(workspace)
         samples.pack(fill="x", pady=(12, 0))
-        header = tk.Frame(samples, bg="white")
+        header = themed_frame(samples, theme, "card")
         header.pack(fill="x", padx=12, pady=(7, 5))
         label(header, "样本", 12, bold=True).pack(side="left")
-        self.history_metrics = label(header, size=9, color=MUTED)
+        self.history_metrics = label(header, size=9, color="muted")
         self.history_metrics.pack(side="left", padx=10)
-        table_frame = tk.Frame(samples, bg="white")
-        table_frame.pack(fill="x", padx=12, pady=(0, 7))
+        table_frame = themed_frame(samples, theme, "card")
+        table_frame.pack(fill="x", padx=12, pady=(7, 11))
         table_frame.columnconfigure(0, weight=1)
         self.history_table = ttk.Treeview(table_frame, show="headings", selectmode="browse", height=SAMPLE_ROWS)
         self.history_table.grid(row=0, column=0, sticky="ew")
@@ -554,51 +638,109 @@ class App:
         self._show_history_variables(())
 
     def _device_layout(self):
-        header = panel(self.device_tab)
+        theme = self.theme
+        header = self._panel(self.device_tab)
         header.pack(fill="x", pady=(0, 10))
-        actions = tk.Frame(header, bg="white")
+        actions = themed_frame(header, theme, "card")
         actions.pack(fill="x", padx=12, pady=(8, 3))
         label(actions, "探针与目标", 13, bold=True).pack(side="left")
-        self.device_button = ttk.Button(actions, text="读取详情", takefocus=0, command=self._read_device)
+        self.device_button = RoundedButton(actions, text="读取详情", theme=theme, takefocus=0,
+                                           command=self._read_device)
         self.device_button.pack(side="right")
         # 默认摘要与详细内容使用同一份硬件快照，切换开关时不重新连接。
         self.device_detailed = tk.BooleanVar(value=False)
         ttk.Checkbutton(actions, text="详细信息", variable=self.device_detailed,
                         style="Device.TCheckbutton", takefocus=0,
                         command=self._toggle_device_details).pack(side="right", padx=(0, 12))
-        self.device_options = tk.Frame(header, bg="white")
+        self.device_options = themed_frame(header, theme, "card")
         # HSE 是板级输入，留空时保留时钟来源与倍数，由用户提供频率后再计算。
-        label(self.device_options, "HSE (MHz，可选)", 9, MUTED).pack(side="left")
+        label(self.device_options, "HSE (MHz，可选)", 9, "muted").pack(side="left")
         self.device_hse = ttk.Entry(self.device_options, width=8)
         self.device_hse.pack(side="left", padx=5)
-        self.device_feedback = label(header, size=9, color=MUTED, anchor="w", justify="left")
+        self.device_feedback = label(header, size=9, color="muted", anchor="w", justify="left")
         self.device_feedback.pack(fill="x", padx=12, pady=(0, 6))
         self.device_feedback.bind("<Configure>", lambda event: self.device_feedback.configure(wraplength=event.width))
         self.device_metrics = label(header, size=9, anchor="w", justify="left")
         self.device_metrics.pack(fill="x", padx=12, pady=(0, 10))
 
         # 属性表支持横向滚动以保留完整的芯片型号、序列号和 UID。
-        card = panel(self.device_tab)
+        card = self._panel(self.device_tab)
         card.pack(fill="both", expand=True)
-        card.rowconfigure(0, weight=1)
-        card.columnconfigure(0, weight=1)
-        self.device_table = ttk.Treeview(card, columns=("value",), selectmode="browse",
+        table_frame = themed_frame(card, theme, "card")
+        table_frame.pack(fill="both", expand=True, padx=12, pady=11)
+        table_frame.rowconfigure(0, weight=1)
+        table_frame.columnconfigure(0, weight=1)
+        self.device_table = ttk.Treeview(table_frame, columns=("value",), selectmode="browse",
                                          style="DeviceOverview.Treeview")
         self.device_table.heading("#0", text="属性")
         self.device_table.heading("value", text="设备报告与规格")
         self.device_table.column("#0", width=170, minwidth=140, stretch=False)
         self.device_table.column("value", width=430, minwidth=380)
-        self.device_table.tag_configure("section", background="#EBF2F7", foreground=NAVY, font=(FONT, 9, "bold"))
-        self.device_vertical = ttk.Scrollbar(card, orient="vertical", command=self.device_table.yview)
-        self.device_horizontal = ttk.Scrollbar(card, orient="horizontal", command=self.device_table.xview)
-        self.device_table.configure(yscrollcommand=self.device_vertical.set, xscrollcommand=self.device_horizontal.set)
+        self.device_table.tag_configure("section", background=theme.heading_bg,
+                                        foreground=theme.section_fg, font=(FONT, 9, "bold"))
+        self.device_vertical = ttk.Scrollbar(table_frame, orient="vertical", command=self.device_table.yview)
+        self.device_horizontal = ttk.Scrollbar(table_frame, orient="horizontal", command=self.device_table.xview)
+        self.device_table.configure(yscrollcommand=self.device_vertical.set, xscrollcommand=self._device_xscroll)
         self.device_table.grid(row=0, column=0, sticky="nsew")
+        # 用 1 像素细线勾勒设备详情表头并分隔两列，避免单元格边框在相邻边叠加成双线。
+        self._device_header_rules = tuple(
+            themed_frame(table_frame, theme, "toggle_border", bd=0, highlightthickness=0)
+            for _ in range(6)
+        )
+        for rule in self._device_header_rules:
+            rule.lift()
+        self.device_table.bind("<Configure>", self._layout_device_header_rules, add="+")
         self._show_device_details()
+        self.device_table.after_idle(self._layout_device_header_rules)
+
+    def _device_xscroll(self, first, last):
+        self.device_horizontal.set(first, last)
+        self._layout_device_header_rules()
+
+    def _layout_device_header_rules(self, _event=None):
+        rules = getattr(self, "_device_header_rules", None)
+        if not rules or not hasattr(self, "device_table"):
+            return
+        table = self.device_table
+        try:
+            width, height = table.winfo_width(), table.winfo_height()
+        except tk.TclError:
+            return
+        # 通过行区域探测表头底边，兼容字体、内边距和主题变化。
+        probe_x = min(8, max(0, width - 1))
+        heading_end = 0
+        if width > 1 and height > 1:
+            limit = min(height, 120)
+            while heading_end < limit and table.identify_region(probe_x, heading_end) != "heading":
+                heading_end += 1
+            while heading_end < limit and table.identify_region(probe_x, heading_end) == "heading":
+                heading_end += 1
+        if heading_end <= 1:
+            for rule in rules:
+                rule.place_forget()
+            return
+        columns = ("#0", "value")
+        col0 = int(table.column("#0", "width"))
+        total = sum(int(table.column(name, "width")) for name in columns)
+        offset = table.xview()[0] * total if total > 0 else 0.0
+        split_x = round(col0 - offset)
+        top, heading_bottom, left, right, split, bottom = rules
+        top.place(x=0, y=0, width=width, height=1)
+        heading_bottom.place(x=0, y=heading_end - 1, width=width, height=1)
+        left.place(x=0, y=0, width=1, height=height)
+        right.place(x=width - 1, y=0, width=1, height=height)
+        bottom.place(x=0, y=height - 1, width=width, height=1)
+        if 0 < split_x < width - 1:
+            split.place(x=split_x, y=1, width=1, height=max(1, heading_end - 2))
+        else:
+            split.place_forget()
+        for rule in rules:
+            rule.lift()
 
     def _toggle_device_details(self):
         # 详细页沿用原表格行高，展开滚动条及 HSE 换算设置。
         if self.device_detailed.get():
-            self.device_table.configure(style="Treeview")
+            self.device_table.configure(style="DeviceDetailed.Treeview")
             self.device_options.pack(fill="x", padx=12, pady=(0, 6), before=self.device_feedback)
             self.device_vertical.grid(row=0, column=1, sticky="ns")
             self.device_horizontal.grid(row=1, column=0, sticky="ew")
@@ -610,6 +752,7 @@ class App:
         self._show_device_details()
         self._sync_controls()
         self._refresh_device_metrics()
+        self.device_table.after_idle(self._layout_device_header_rules)
 
     def _selected_probe(self) -> ProbeInfo | None:
         index = self.probe_combo.current()
@@ -618,14 +761,17 @@ class App:
     def _probe_selected(self, _event=None):
         # 探针切换或重新扫描后清掉旧结果，避免将前一个目标的信息显示给新连接。
         self.device_info = None
+        self._device_snapshot = None
         self._show_device_details()
         self._sync_controls()
         self._refresh_device_tab()
 
     def _refresh_device_tab(self):
         if self._page.get() == "device":
-            self._refresh_device_metrics()
-            if self.device_info is None:
+            if not self.paused:
+                self._refresh_device_metrics()
+            # 暂停期间只保留上次内容，不重新连接探针或自动读取设备详情。
+            if self.device_info is None and not self.paused and self.sampling is None:
                 self._read_device(automatic=True)
 
     def _read_device(self, *, automatic=False):
@@ -663,6 +809,11 @@ class App:
 
     def _show_device_details(self):
         info = self.device_info
+        if info is not None:
+            self._device_snapshot = info
+        elif self.sampling is not None and self._device_snapshot is not None:
+            # 采样或暂停占用探针时显示之前读取的内容，不重新读取或清空表格。
+            info = self._device_snapshot
         selected = self._selected_probe()
         if info is None:
             info = DeviceDetails((("设备", selected.description), ("序列号 / ID", selected.uid)) if selected else ())
@@ -718,9 +869,19 @@ class App:
         rtt_state = "normal" if idle and rtt_enabled else "disabled"
         self.rtt_address_entry.configure(state=rtt_state)
         self.rtt_channel_spin.configure(state=rtt_state)
-        self.start_button.configure(state="normal" if idle and self.channels and
-                                    self.probe_combo.current() >= 0 else "disabled")
-        self.stop_button.configure(state="normal" if busy and not self.sampling.stopping else "disabled")
+        if busy:
+            stopping = self.sampling.stopping
+            self.start_button.configure(text="停止中" if stopping else "停止",
+                                        state="disabled" if stopping else "normal")
+            self.pause_button.configure(
+                text="继续" if self.paused else "暂停",
+                style="Selected.TButton" if self.paused and not stopping else "TButton",
+                state="disabled" if stopping else "normal")
+        else:
+            self.start_button.configure(
+                text="开始",
+                state="normal" if idle and self.channels and self.probe_combo.current() >= 0 else "disabled")
+            self.pause_button.configure(text="暂停", style="TButton", state="disabled")
         selected = self._selected_probe()
         self.device_button.configure(text="重新读取" if self.device_info else "读取详情",
                                      state="normal" if idle and selected else "disabled")
@@ -762,26 +923,28 @@ class App:
         self._channel_vars.clear()
         for child in self.channel_rows.winfo_children():
             child.destroy()
+        theme = self.theme
         if not channels:
-            label(self.channel_rows, "从目标固件的 ELF / AXF 添加变量。", 9, MUTED,
+            label(self.channel_rows, "从目标固件的 ELF / AXF 添加变量。", 9, "muted",
                   wraplength=220, justify="left").pack(anchor="w", pady=6)
         for index, channel in enumerate(channels):
-            row = tk.Frame(self.channel_rows, bg="white", highlightbackground=BORDER,
-                           highlightcolor=BORDER, highlightthickness=1)
-            row.pack(fill="x", pady=(0, 3))
+            row = themed_frame(self.channel_rows, theme, "card", highlight="border")
+            row.pack(fill="x", pady=(0, 6))
             color_strip = tk.Frame(row, bg=COLORS[index], width=4)
             color_strip.pack(side="left", fill="y")
-            button = ttk.Button(row, text="编辑", width=4, takefocus=0,
-                                command=lambda i=index: self.edit_channel(index=i))
-            button.pack(side="right", padx=3)
+            button = RoundedButton(row, text="编辑", width=4, style="Small.TButton", theme=theme,
+                                   takefocus=0, command=lambda i=index: self.edit_channel(index=i))
+            button.pack(side="right", padx=(4, 5), pady=2)
             self._edit_buttons.append(button)
             visible = tk.BooleanVar(value=channel.name not in self._hidden_channels)
             self._channel_vars.append(visible)
-            check = tk.Checkbutton(row, variable=visible, bg="white", activebackground="white",
+            check = tk.Checkbutton(row, variable=visible, bg=theme.card, activebackground=theme.card,
+                                   selectcolor=theme.card,
                                    highlightthickness=0, bd=0, padx=0,
                                    command=lambda n=channel.name, v=visible: self._toggle_channel(n, v))
+            theme_widget(check, theme, background="card", activebackground="card", selectcolor="card")
             check.pack(side="left", padx=(3, 0))
-            texts = tk.Frame(row, bg="white")
+            texts = themed_frame(row, theme, "card")
             texts.pack(side="left", fill="x", expand=True)
             name = channel.name if len(channel.name) < 20 else channel.name[:19] + "…"
             # 默认只显示通道名称；类型和地址可在「编辑」对话框中查看。
@@ -855,11 +1018,110 @@ class App:
         window = tk.Toplevel(self.root)
         window.title(title)
         window.transient(self.root)
-        window.configure(bg="white")
         window.geometry(f"{width}x{height}+{self.root.winfo_rootx() + 60}+{self.root.winfo_rooty() + 60}")
+        theme_widget(window, self.theme, background="card")
         window.grab_set()
         window.bind("<Escape>", lambda _event: window.destroy())
         return window
+
+    def open_settings(self):
+        existing = self._settings_window
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    existing.grab_set()
+                    return
+            except tk.TclError:
+                pass
+        theme = self.theme
+        window = self._dialog("设置", 380, 261)
+        self._settings_window = window
+        content = themed_frame(window, theme, "card")
+        content.pack(fill="both", expand=True, padx=18, pady=14)
+        label(content, "外观", 12, bold=True).pack(anchor="w")
+        label(content, "配色主题", 9, "muted").pack(anchor="w", pady=(10, 4))
+        names = [item.name for item in THEMES.values()]
+        theme_var = tk.StringVar(value=self.theme.name)
+        combo = ttk.Combobox(content, textvariable=theme_var, values=names, state="readonly",
+                             font=(FONT, 10))
+        combo.pack(fill="x")
+        label(content, "切换后立即生效，并保存到配置文件。", 9, "muted", anchor="w",
+              justify="left").pack(fill="x", pady=(8, 0))
+        label(content, "历史数据", 12, bold=True).pack(anchor="w", pady=(16, 6))
+        skip_var = tk.BooleanVar(value=self.skip_delete_confirm)
+        ttk.Checkbutton(content, text="删除历史数据时不再弹出确认", variable=skip_var,
+                        style="Settings.TCheckbutton", takefocus=0,
+                        command=lambda: self._set_skip_delete_confirm(bool(skip_var.get()))).pack(anchor="w")
+        label(content, "开启后点击「删除」将直接移除所选 CSV 文件。", 9, "muted", anchor="w",
+              justify="left").pack(fill="x", pady=(6, 0))
+        by_name = {item.name: key for key, item in THEMES.items()}
+
+        def choose(_event=None):
+            key = by_name.get(theme_var.get())
+            if key is not None:
+                self._apply_theme(key)
+
+        combo.bind("<<ComboboxSelected>>", choose)
+
+    def _set_skip_delete_confirm(self, skip):
+        self.skip_delete_confirm = bool(skip)
+        self._persist_rtt_settings()
+
+    def _apply_theme(self, key):
+        new = get_theme(key)
+        old = self.theme
+        if new.key == old.key:
+            return
+        self.theme = new
+        self.theme_key = new.key
+        self.root.dap_theme = new
+        self.root.configure(bg=new.page)
+        alive = []
+        dynamic = []
+        for widget, roles in getattr(self.root, "_dap_theme_bindings", []):
+            try:
+                if not widget.winfo_exists():
+                    continue
+                fixed = {}
+                follows_parent = {}
+                for option, role in roles.items():
+                    if role == PARENT_BG:
+                        follows_parent[option] = True
+                    else:
+                        fixed[option] = getattr(new, role)
+                if fixed:
+                    widget.configure(**fixed)
+                alive.append((widget, roles))
+                if follows_parent:
+                    dynamic.append((widget, follows_parent))
+            except tk.TclError:
+                continue
+        self.root._dap_theme_bindings = alive
+        self._apply_custom_theme(self.root, new)
+        for widget, options in dynamic:
+            try:
+                widget.configure(**{option: widget.master.cget("bg") for option in options})
+            except tk.TclError:
+                pass
+        self._style()
+        if hasattr(self, "device_table"):
+            self.device_table.tag_configure("section", background=new.heading_bg,
+                                            foreground=new.section_fg, font=(FONT, 9, "bold"))
+            self._layout_device_header_rules()
+        self._persist_rtt_settings()
+        self._request_frame()
+
+    def _apply_custom_theme(self, widget, theme):
+        for child in widget.winfo_children():
+            apply = getattr(child, "apply_theme", None)
+            if callable(apply):
+                try:
+                    apply(theme)
+                except tk.TclError:
+                    continue
+            self._apply_custom_theme(child, theme)
 
     def _firmware_symbols(self, path):
         stamp = firmware_stamp(path)
@@ -884,7 +1146,8 @@ class App:
             notices.append(f"已移除 {len(result.invalid)} 个失效通道。")
         try:
             save_settings(self.settings_path, self.channels, path,
-                          self._current_rtt_settings(), stamp)
+                          self._current_rtt_settings(), stamp, self.theme_key,
+                          self.skip_delete_confirm)
         except OSError as exc:
             notices.append(f"通道地址未能保存：{exc}")
         self._firmware_notice = "  ".join(notices)
@@ -935,7 +1198,8 @@ class App:
     def _save_channel_list(self, channels, window):
         try:
             save_settings(self.settings_path, channels, self.firmware_path,
-                          self._current_rtt_settings(), self._firmware_stamp)
+                          self._current_rtt_settings(), self._firmware_stamp, self.theme_key,
+                          self.skip_delete_confirm)
         except OSError as exc:
             messagebox.showerror("无法保存通道", str(exc), parent=window)
             return False
@@ -957,14 +1221,14 @@ class App:
             kinds = tuple(kind for kind, decoder in FORMATS.items() if decoder.size == symbol.size)
         fields = [tk.StringVar(value=value) for value in defaults]
         for i, title in enumerate(("通道名称", "RAM 地址（十进制或 0x 十六进制）", "数据类型")):
-            label(window, title, 9, MUTED, anchor="w").pack(fill="x", padx=16, pady=(8, 2))
+            label(window, title, 9, "muted", anchor="w").pack(fill="x", padx=16, pady=(8, 2))
             field = (ttk.Entry(window, textvariable=fields[i], font=(FONT, 10)) if i < 2 else
                      ttk.Combobox(window, textvariable=fields[i], values=kinds,
                                   state="readonly", font=(FONT, 10)))
             field.pack(fill="x", padx=16)
             if i == 0:
                 field.focus_set()
-        bar = tk.Frame(window, bg="white")
+        bar = themed_frame(window, self.theme, "card")
         bar.pack(fill="x", padx=16, pady=10)
 
         def save():
@@ -995,9 +1259,11 @@ class App:
             del channels[index]
             self._save_channel_list(channels, window)
 
-        ttk.Button(bar, text="保存", style="Primary.TButton", takefocus=0, command=save).pack(side="right")
+        RoundedButton(bar, text="保存", style="Primary.TButton", theme=self.theme,
+                      takefocus=0, command=save).pack(side="right")
         if original:
-            ttk.Button(bar, text="移除通道", takefocus=0, command=remove).pack(side="left")
+            RoundedButton(bar, text="移除通道", theme=self.theme,
+                          takefocus=0, command=remove).pack(side="left")
         window.bind("<Return>", lambda _event: save())
 
     def import_symbols(self, *, change=False):
@@ -1027,25 +1293,25 @@ class App:
         if len(self.channels) >= MAX_CHANNELS:
             return
         window = self._dialog(f"固件符号 · {path.name}", 650, 450)
-        label(window, "按名称或结构体成员路径查找 RAM 变量", 9, MUTED, anchor="w").pack(
+        label(window, "按名称或结构体成员路径查找 RAM 变量", 9, "muted", anchor="w").pack(
             fill="x", padx=15, pady=(10, 2))
         search = tk.StringVar()
         entry = ttk.Entry(window, textvariable=search, font=(FONT, 10))
         entry.pack(fill="x", padx=15)
-        frame = tk.Frame(window, bg="white")
-        frame.pack(fill="both", expand=True, padx=15, pady=8)
+        tree_frame = themed_frame(window, self.theme, "card")
+        tree_frame.pack(fill="both", expand=True, padx=15, pady=8)
         # 树列显示折叠层级，其他列保留成员的地址、类型与宽度。
-        tree = ttk.Treeview(frame, columns=("address", "kind", "size"), show="tree headings", selectmode="browse")
+        tree = ttk.Treeview(tree_frame, columns=("address", "kind", "size"), show="tree headings", selectmode="browse")
         for key, name, width in (("#0", "变量／成员", 320), ("address", "地址", 125),
                                  ("kind", "采样类型", 82), ("size", "字节", 56)):
             tree.heading(key, text=name)
             tree.column(key, width=width, stretch=key == "#0")
         tree.tag_configure("group", font=(FONT, 9, "bold"))
-        scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         tree.pack(side="left", fill="both", expand=True)
-        note = label(window, size=9, color=MUTED)
+        note = label(window, size=9, color="muted")
         note.pack(side="left", padx=15)
         folders = {}
         open_before_search = set()
@@ -1121,8 +1387,9 @@ class App:
         tree.bind("<<TreeviewSelect>>", update_add_state)
         tree.bind("<Double-Button-1>", double_click)
         window.bind("<Return>", enter)
-        add_button = ttk.Button(window, text="添加选中变量", style="Primary.TButton", takefocus=0,
-                                command=lambda: add_variable(selected_item()))
+        add_button = RoundedButton(window, text="添加选中变量", style="Primary.TButton",
+                                   theme=self.theme, takefocus=0,
+                                   command=lambda: add_variable(selected_item()))
         add_button.pack(side="right", padx=15, pady=(0, 10))
         populate()
         entry.focus_set()
@@ -1174,7 +1441,8 @@ class App:
     def _persist_rtt_settings(self):
         try:
             save_settings(self.settings_path, self.channels, self.firmware_path,
-                          self._current_rtt_settings(), self._firmware_stamp)
+                          self._current_rtt_settings(), self._firmware_stamp, self.theme_key,
+                          self.skip_delete_confirm)
         except OSError:
             pass
 
@@ -1257,13 +1525,48 @@ class App:
             self.detail.set(f"启动采样进程失败 · {str(exc) or type(exc).__name__}")
             return
         self.sampling = sampler
+        self.paused = False
         self._sampling_link = (selected.key, clock_hz)
         self.status.set("正在连接")
         self.detail.set("正在通过 SWD 附加到目标并定位 RTT 控制块。" if rtt else "正在通过 SWD 附加到目标。")
         self._sync_controls()
 
+    def _toggle_sampling(self):
+        if self.sampling is None:
+            self.start()
+        else:
+            self.stop()
+
+    def _toggle_pause(self):
+        if self.paused:
+            self.resume()
+        else:
+            self.pause()
+
+    def pause(self):
+        if self.sampling is None or self.sampling.stopping or self.paused:
+            return
+        self.paused = True
+        self.sampling.request_pause()
+        self.status.set("已暂停")
+        self.detail.set("采样已暂停，点击「继续」恢复；点击「停止」结束本次采样。")
+        self._sync_controls()
+        # 暂停时子进程会送出最后一批样本，稍后再绘制一帧使其显示。
+        self.root.after(40, self._request_frame)
+
+    def resume(self):
+        if self.sampling is None or self.sampling.stopping or not self.paused:
+            return
+        self.paused = False
+        self.sampling.request_resume()
+        self.status.set("正在采样")
+        self.detail.set("采样时间来自主机单调时钟。")
+        self._sync_controls()
+        self._request_frame()
+
     def stop(self):
         if self.sampling is not None:
+            self.paused = False
             self.sampling.request_stop()
             self.status.set("正在停止")
             self.detail.set("等待探针断开并接收最后一批样本。")
@@ -1340,12 +1643,17 @@ class App:
                 self._table_columns(data.channels)
                 if not self.sampling.stopping:
                     self._begin_frame_timer_resolution()
-                    self.status.set("正在采样")
-                    self.detail.set("采样时间来自主机单调时钟。")
+                    if self.paused:
+                        self.status.set("已暂停")
+                        self.detail.set("采样已暂停，点击「继续」恢复；点击「停止」结束本次采样。")
+                    else:
+                        self.status.set("正在采样")
+                        self.detail.set("采样时间来自主机单调时钟。")
             elif event == "stopped":
                 self._end_frame_timer_resolution()
                 # 接收线程已处理末批并回收子进程，才允许再次启动或关闭窗口。
                 self.sampling = None
+                self.paused = False
                 self._sampling_link = None
                 if self.closing:
                     self.close()
@@ -1366,12 +1674,13 @@ class App:
         self._sample_start = None  # None 表示实时跟随最后一页。
         self._sample_view = (0, 0, 0)
         self.sample_scroll.set(0, 1)
-        columns = ("seq", "time", "read", "missed", *(f"ch{i}" for i in range(len(channels))))
-        headings = ("序号", "时间 (µs)", "读取 (µs)", "漏点", *(ch.name for ch in channels))
+        columns = ("seq", "time", *(f"ch{i}" for i in range(len(channels))))
+        headings = ("序号", "时间 (µs)", *(ch.name for ch in channels))
         self.table.configure(columns=columns)
-        for key, name, width in zip(columns, headings, (66, 104, 86, 60, *([115] * len(channels)))):
+        for key, name, width in zip(columns, headings, (66, 104, *([115] * len(channels)))):
             self.table.heading(key, text=name, anchor="w")
-            self.table.column(key, width=width, minwidth=width, stretch=key.startswith("ch"), anchor="w")
+            # 关闭自动拉伸，手动拖动表头调整后的列宽不会被布局事件弹回。
+            self.table.column(key, width=width, minwidth=40, stretch=False, anchor="w")
 
     def _table_selected(self, _event):
         picked = self.table.selection()
@@ -1482,15 +1791,16 @@ class App:
         if self.history_timeline.selected is not self._rendered_history_cursor:
             self._rendered_history_cursor = self.history_timeline.selected
             self._refresh_history_samples(focus=self._rendered_history_cursor)
-        if self.sampling is not None and not self.sampling.stopping and self.timeline.follow:
+        if (self.sampling is not None and not self.sampling.stopping
+                and not self.paused and self.timeline.follow):
             self._schedule_frame(live=True)
 
     def _sample_tick(self):
         self._sample_timer = None
         self._refresh_samples()
-        if self._page.get() == "device":
+        if self._page.get() == "device" and not self.paused:
             self._refresh_device_metrics()
-        if self.sampling is not None:
+        if self.sampling is not None and not self.paused:
             # 低频更新历史边界，也在时钟投递失败后恢复 Tk 定时绘制。
             self._request_frame()
         self._sample_timer = self.root.after(250, self._sample_tick)
@@ -1535,8 +1845,8 @@ class App:
             self.table.delete(*self.table.get_children())
             self._table_rows = {str(row.sequence): row for row in rows}
             for ident, row in self._table_rows.items():
-                self.table.insert("", "end", iid=ident, values=(row.sequence, row.time_us, row.read_us,
-                                  row.missed_before, *(display_value(value) for value in row.values)))
+                self.table.insert("", "end", iid=ident, values=(
+                    row.sequence, row.time_us, *(display_value(value) for value in row.values)))
             if selected and str(selected.sequence) in self._table_rows:
                 self.table.selection_set(str(selected.sequence))
         stats = capture.stats()
@@ -1617,14 +1927,57 @@ class App:
             if index >= 0:
                 self.history_list.selection_set(index)
                 self.history_list.see(index)
+        self._sync_history_delete_button()
+
+    def _sync_history_delete_button(self):
+        if not hasattr(self, "history_delete_button"):
+            return
+        picked = self.history_list.curselection() if self._history_layout_ready() else ()
+        valid = bool(picked) and picked[0] < len(self._history_files)
+        self.history_delete_button.configure(state="normal" if valid else "disabled")
 
     def _history_selected(self, _event):
+        self._sync_history_delete_button()
         picked = self.history_list.curselection()
         if not picked or picked[0] >= len(self._history_files):
             return
         path = self._history_files[picked[0]]
         if path != self._history_loaded_path:
             self._open_history_csv(path)
+
+    def _delete_history_csv(self):
+        picked = self.history_list.curselection()
+        if not picked or picked[0] >= len(self._history_files):
+            return
+        path = self._history_files[picked[0]]
+        if not self.skip_delete_confirm and not messagebox.askyesno(
+                "删除历史数据",
+                f"确定要删除以下历史数据吗？\n{path}\n\n此操作不可撤销。",
+                parent=self.root):
+            return
+        try:
+            path.unlink()
+        except OSError as exc:
+            messagebox.showerror("删除失败", str(exc), parent=self.root)
+            return
+        if path in self._extra_csvs:
+            self._extra_csvs.remove(path)
+        if path == self._history_loaded_path:
+            self._clear_history_view()
+        self._refresh_history_files()
+        self.detail.set(f"已删除 {path.name}")
+
+    def _clear_history_view(self):
+        self.history_capture = None
+        self._history_loaded_path = None
+        self._rendered_history_cursor = None
+        self.history_timeline.set_capture(None)
+        self.history_timeline.fit_x(HISTORY_TIMEBASE_US)
+        self._history_table_columns(())
+        self._show_history_variables(())
+        self.history_metrics.configure(text="")
+        self._refresh_history_header()
+        self._request_frame()
 
     def _open_history_dir(self):
         try:
@@ -1686,13 +2039,12 @@ class App:
         self._history_sample_start = None
         self._history_sample_view = (0, 0, 0)
         self.history_sample_scroll.set(0, 1)
-        columns = ("seq", "time", "read", "missed", *(f"ch{i}" for i in range(len(channels))))
-        headings = ("序号", "时间 (µs)", "读取 (µs)", "漏点", *(ch.name for ch in channels))
+        columns = ("seq", "time", *(f"ch{i}" for i in range(len(channels))))
+        headings = ("序号", "时间 (µs)", *(ch.name for ch in channels))
         self.history_table.configure(columns=columns)
-        for key, name, width in zip(columns, headings, (66, 104, 86, 60, *([115] * len(channels)))):
+        for key, name, width in zip(columns, headings, (66, 104, *([115] * len(channels)))):
             self.history_table.heading(key, text=name, anchor="w")
-            self.history_table.column(key, width=width, minwidth=width,
-                                      stretch=key.startswith("ch"), anchor="w")
+            self.history_table.column(key, width=width, minwidth=40, stretch=False, anchor="w")
 
     def _show_history_variables(self, channels):
         for child in self.history_vars_rows.winfo_children():
@@ -1700,8 +2052,9 @@ class App:
         self._history_var_vars.clear()
         self._history_hidden = set()
         self.history_timeline.set_hidden(())
+        theme = self.theme
         if not channels:
-            label(self.history_vars_rows, "加载 CSV 后显示变量", 9, MUTED).pack(anchor="w", padx=4, pady=4)
+            label(self.history_vars_rows, "加载 CSV 后显示变量", 9, "muted").pack(anchor="w", padx=4, pady=4)
             self._sync_history_select_button()
             return
         for index, channel in enumerate(channels):
@@ -1710,10 +2063,11 @@ class App:
             color = COLORS[index % len(COLORS)]
             check = tk.Checkbutton(
                 self.history_vars_rows, text=channel.name, variable=visible,
-                bg="white", activebackground="white", anchor="w", font=(FONT, 9),
-                fg=color, activeforeground=color, selectcolor="white",
+                bg=theme.card, activebackground=theme.card, anchor="w", font=(FONT, 9),
+                fg=color, activeforeground=color, selectcolor=theme.card,
                 highlightthickness=0, bd=0, padx=2,
                 command=lambda i=index, v=visible: self._toggle_history_channel(i, v))
+            theme_widget(check, theme, background="card", activebackground="card", selectcolor="card")
             check.pack(anchor="w", fill="x")
             check.bind("<MouseWheel>", self._scroll_history_vars)
         self._sync_history_select_button()
@@ -1799,8 +2153,7 @@ class App:
             self._history_table_rows = {str(row.sequence): row for row in rows}
             for ident, row in self._history_table_rows.items():
                 self.history_table.insert("", "end", iid=ident, values=(
-                    row.sequence, row.time_us, row.read_us, row.missed_before,
-                    *(display_value(value) for value in row.values)))
+                    row.sequence, row.time_us, *(display_value(value) for value in row.values)))
             if selected and str(selected.sequence) in self._history_table_rows:
                 self.history_table.selection_set(str(selected.sequence))
 
