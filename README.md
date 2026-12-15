@@ -23,6 +23,7 @@ The UI is built with Tkinter. All channels share one time axis and one value axi
 
 - Sample up to **10 memory variables** at a fixed rate of **1–5000 Hz** (default 1000 Hz) or at the maximum read rate. The dropdown includes 1, 2, 3, 4, and 5 kHz presets.
 - Data types: `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `f32`.
+- Native J-Link sampling prefers probe-side High-Speed Sampling (HSS): the probe reads variables on schedule and returns timestamped data in batches, falling back to host-polled reads when unavailable. J-Link BASE/PLUS/EDU support up to 10 memory blocks at 1 kHz with HSS.
 - SWD clock request configurable from **0.05 MHz to 20 MHz** (default 10 MHz, decimal MHz supported).
 - The Device Details tab shows probe information, target identification, CPU features, and measured sampling performance. Hardware IDs identify STM32G4 model families. [Device Details](docs/项目文档.md#设备详情)
 - The Curve Redraw tab lists saved CSVs from `captures/`, lets you switch between them or import a CSV from anywhere, and redraws curves with the cursor, zoom controls, and synchronized sample table. [Curve Redraw](docs/项目文档.md#曲线重绘)
@@ -128,6 +129,7 @@ An empty cell means that channel's read failed for that row.
 
 ## Sampling Behavior
 
+- Native J-Link uses SEGGER HSS when available (up to about 1 kHz on BASE/PLUS): the probe samples on schedule and the host retrieves microsecond timestamps and raw channel values via `JLINK_HSS_Read`. If the target is halted, HSS is unsupported, or start fails, sampling falls back to host-polled reads. In HSS mode `read_us` is recorded as 0.
 - Sampling runs in a separate process that sends samples in batches of about 16 ms (typically 16 rows per batch at 1 kHz).
 - The main process receives batches into a ring buffer that keeps the latest **50,000 rows**. Live plotting targets 60 fps at every fixed rate and in Maximum Rate mode.
 - At fixed rates of 2 kHz and above, the sampler busy-waits for up to 200 µs before each deadline and requests higher priority for the Windows sampling process and thread.
@@ -143,7 +145,8 @@ An empty cell means that channel's read failed for that row.
 | --- | --- |
 | `dap_scope/__main__.py` | Entry point with Windows `freeze_support()` handling. |
 | `dap_scope/app.py` | Tk UI, 60 fps drawing schedule, controls, sample table, CSV save and Curve Redraw tab. |
-| `dap_scope/probe.py` | Exclusive SWD session, read planning, block/batched reads, fault fallback. |
+| `dap_scope/probe.py` | Exclusive SWD session, J-Link HSS reading and fallback, read planning, block/batched reads, fault fallback. |
+| `dap_scope/jlink.py` | Native J-Link probe wrapper and SEGGER HSS DLL interface. |
 | `dap_scope/sampling_process.py` | Sampling subprocess, batch transport, lifecycle and shutdown. |
 | `dap_scope/acquisition.py` | Monotonic-clock scheduling, timestamps, ring buffer, statistics, CSV read/write. |
 | `dap_scope/timeline.py` | Shared axes, cursor, zoom/pan, drawing. |

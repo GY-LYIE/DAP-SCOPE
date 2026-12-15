@@ -6,8 +6,8 @@ import threading
 import time
 from ctypes import wintypes
 
-from .acquisition import HIGH_RATE_HZ, Capture, Channel, Sample, record
-from .probe import ProbeInfo, open_reader
+from .acquisition import HIGH_RATE_HZ, Capture, Channel, Sample
+from .probe import ProbeInfo, open_sampler
 
 
 BATCH_INTERVAL_US = 16_000  # 约 16 ms 封批，兼顾跨进程传输次数和界面延迟。
@@ -58,13 +58,13 @@ def _run_worker(probe: ProbeInfo, clock_hz: int, channels: tuple[Channel, ...], 
         # 子进程按扫描时记录的后端打开探针，并在同一进程读取和断开。
         # 连接前已点击停止时直接收尾，避免等待一次无用的 SWD 附加。
         if not stop.is_set():
-            with open_reader(probe, clock_hz, channels) as read:
+            with open_sampler(probe, clock_hz, channels, rate_hz) as run:
                 if not stop.is_set():
                     # 在通知界面开始前设置优先级，采样进程退出时由 Windows 回收。
                     if sys.platform == "win32" and rate_hz is not None and rate_hz >= HIGH_RATE_HZ:
                         _raise_windows_sampling_priority()
                     outbox.put(("connected", None), timeout=2)
-                    record(sink, stop, read)
+                    run(sink, stop)
     except queue.Full:
         error = "界面未及时接收样本，传输队列已满，采样已停止。"
     except Exception as exc:

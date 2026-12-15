@@ -21,6 +21,7 @@ DAP Scope 是一个 Windows 上位机，用于通过 CMSIS-DAP 或原生 SEGGER 
 
 - 最多采样 **10 路内存变量**，支持定速 **1–5000 Hz**（默认 1000 Hz）和「最大速率」，下拉框提供 1、2、3、4、5 kHz 档位。
 - 支持 `u8`、`i8`、`u16`、`i16`、`u32`、`i32`、`f32` 数据类型。
+- 原生 J-Link 优先使用探针端高速采样（HSS），由探针按周期读取变量并批量返回带时间戳数据；不支持时自动回退主机逐轮读取。J-Link BASE／PLUS／EDU 的 HSS 上限为 10 个变量块、1 kHz。
 - SWD 时钟可请求 **0.05–20 MHz**（默认 10 MHz，支持小数 MHz）。
 - 「设备详情」页签查看调试器、目标芯片型号、内核信息和实际采样性能。支持按硬件 ID 识别 STM32G4 型号范围。[设备详情说明](docs/项目文档.md#设备详情)
 - 「曲线重绘」页签列出 `captures/` 中的历史 CSV，可切换或导入其他位置的 CSV 重新绘制曲线，带游标、缩放和同步样本表。[曲线重绘说明](docs/项目文档.md#曲线重绘)
@@ -126,6 +127,7 @@ CSV 用 UTF-8 BOM 编码，保存时包含缓冲区仍保留的样本。点击�
 
 ## 采样行为
 
+- 原生 J-Link 使用 SEGGER HSS 时由探针端定时采样（BASE／PLUS 最高约 1 kHz），主机通过 `JLINK_HSS_Read` 批量取回微秒时间戳及各通道原始值；目标暂停、HSS 不支持或启动失败时回退主机逐轮读取。HSS 模式下 `read_us` 记为 0。
 - 采样在独立子进程中运行，以约 16 ms 为一批发送样本（1 kHz 设置下通常每批 16 行）。
 - 主进程接收批次并写入环形缓冲，保留最近 **50,000 行**。各定速频率和「最大速率」的实时波形统一按 60 fps 调度。
 - 2 kHz 及以上定速在目标时间前最多忙等 200 µs，并在 Windows 上请求提高采样进程和采样线程的优先级。
@@ -141,7 +143,8 @@ CSV 用 UTF-8 BOM 编码，保存时包含缓冲区仍保留的样本。点击�
 | --- | --- |
 | `dap_scope/__main__.py` | 入口，处理 Windows 的 `freeze_support()`。 |
 | `dap_scope/app.py` | Tk 界面、60 fps 绘制调度、控件、样本表、CSV 保存与曲线重绘页签。 |
-| `dap_scope/probe.py` | 独占 SWD 会话、读取规划、块读／合批、故障回退。 |
+| `dap_scope/probe.py` | 独占 SWD 会话、J-Link HSS 读取与回退、读取规划、块读／合批、故障回退。 |
+| `dap_scope/jlink.py` | 原生 J-Link 探针封装与 SEGGER HSS DLL 接口。 |
 | `dap_scope/sampling_process.py` | 采样子进程、批次传输、生命周期与关闭回收。 |
 | `dap_scope/acquisition.py` | 单调时钟调度、时间戳、环形缓冲、统计、CSV 读写。 |
 | `dap_scope/timeline.py` | 共享坐标轴、游标、缩放／平移、绘制。 |

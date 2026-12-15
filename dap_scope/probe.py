@@ -1,9 +1,12 @@
+import ctypes
+import math
 import os
+import struct
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import cache
 
-from .acquisition import Channel, FORMATS
+from .acquisition import Channel, FORMATS, Sample, record
 
 
 ReadRequest = tuple[int, int]
@@ -178,6 +181,143 @@ def _make_reader(target, channels: tuple[Channel, ...], transfer_fault, *, defer
         return tuple(values)
 
     return read
+
+
+class _HSSReader:
+    # J-Link 探针端按固定周期采样，主机只批量取走带时间戳的原始数据。
+    BUFFER_BYTES = 8192
+
+    def __init__(self, hss, period_us: int, timestamp_us: bool, blocks, channels):
+        self.hss = hss
+        self.period_us = period_us
+        self.timestamp_us = timestamp_us
+        offsets = []
+        position = 4  # 每条记录开头为 32 位时间戳。
+        for _, num_bytes in blocks:
+            offsets.append(position)
+            position += num_bytes
+        self.record_size = position
+        self._specs = tuple((offsets[block_index], FORMATS[channel.kind])
+                            for block_index, channel in channels)
+        self._buffer = ctypes.create_string_buffer(
+            self.record_size * max(1, self.BUFFER_BYTES // self.record_size))
+
+    def run(self, sink, stop):
+        last_raw = None
+        sequence = 0
+        time_us = 0
+        # 默认毫秒时间戳的精度为 1 ms，按不短于 1 ms 的周期统计漏点避免误报。
+        miss_period = self.period_us if self.timestamp_us else max(self.period_us, 1000)
+        while not stop.is_set():
+            count = self.hss.read(self._buffer)
+            if count < 0:
+                raise RuntimeError(f"J-Link HSS 读取失败（错误码 {count}）。")
+            if count < self.record_size:
+                if stop.wait(0.001):
+                    break
+                continue
+            data = self._buffer.raw[:count]
+            for position in range(0, count - self.record_size + 1, self.record_size):
+                raw = struct.unpack_from("<I", data, position)[0]
+                if last_raw is None:
+                    missed = 0
+                else:
+                    delta_raw = (raw - last_raw) & 0xFFFFFFFF
+                    delta_us = delta_raw if self.timestamp_us else delta_raw * 1000
+                    steps = max(1, round(delta_us / miss_period))
+                    missed = steps - 1
+                    time_us += delta_us
+                last_raw = raw
+                sequence += missed + 1
+                values = tuple(decoder.unpack_from(data, position + offset)[0]
+                               for offset, decoder in self._specs)
+                sink.append(Sample(sequence, time_us, 0, missed, values))
+        self.close()
+
+    def close(self):
+        with suppress(Exception):
+            self.hss.stop()
+
+
+def _make_hss_reader(session, channels, rate_hz):
+    from .jlink import JLinkHSS
+
+    try:
+        target = session.target
+        cores = getattr(target, "cores", None)
+        core = next(iter(cores.values())) if cores else None
+        if core is None or not core.is_running():
+            return None
+        # HSS 需要 J-Link 知道目标内核类型；通用 CoreSight 附加默认未选择设备。
+        device = getattr(core, "name", "")
+        if not device.startswith("Cortex-M"):
+            return None
+        probe = session.probe
+        probe._link.exec_command(f"Device = {device}")
+        hss = JLinkHSS(probe)
+        caps = hss.get_caps()
+        if caps.max_blocks <= 0:
+            return None
+    except Exception:
+        return None
+    blocks: list[tuple[int, int]] = []
+    block_index: dict[tuple[int, int], int] = {}
+    assignments = []
+    for channel in channels:
+        size = FORMATS[channel.kind].size
+        key = (channel.address, size)
+        index = block_index.get(key)
+        if index is None:
+            index = len(blocks)
+            block_index[key] = index
+            blocks.append(key)
+        assignments.append((index, channel))
+    if not blocks or len(blocks) > caps.max_blocks:
+        return None
+
+    min_period_us = math.ceil(1_000_000 / caps.max_freq) if caps.max_freq > 0 else None
+    if rate_hz is None:
+        period_us = min_period_us or 1000
+    else:
+        period_us = round(1_000_000 / rate_hz)
+        if min_period_us is not None:
+            period_us = max(period_us, min_period_us)
+    # 能力位 1 表示探针支持微秒时间戳标志；否则 DLL 返回毫秒时间戳。
+    timestamp_us = bool(caps.caps & 2)
+    flags = 1 if timestamp_us else 0
+    try:
+        status = hss.start(blocks, period_us, flags)
+    except Exception:
+        return None
+    if status < 0:
+        with suppress(Exception):
+            hss.stop()
+        return None
+    return _HSSReader(hss, period_us, timestamp_us, blocks, assignments)
+
+
+@contextmanager
+def open_sampler(probe_info: ProbeInfo, clock_hz: int, channels: tuple[Channel, ...], rate_hz: int | None):
+    # J-Link 优先使用探针端 HSS；探针或目标不支持时回退到主机逐轮读取。
+    with probe_session(probe_info, clock_hz) as session:
+        session.open()
+        if probe_info.backend == "jlink" and session.probe is not None:
+            hss_reader = _make_hss_reader(session, channels, rate_hz)
+            if hss_reader is not None:
+                try:
+                    yield hss_reader.run
+                finally:
+                    hss_reader.close()
+                return
+        from pyocd.core.exceptions import TransferFaultError
+
+        reader = _make_reader(session.target, channels, TransferFaultError,
+                              deferred_transfers=probe_info.backend == "cmsis-dap")
+
+        def run(sink, stop):
+            record(sink, stop, reader)
+
+        yield run
 
 
 def _probe_type(backend: str):
