@@ -104,6 +104,7 @@ class Timeline(tk.Canvas):
         self.changed = changed
         self.capture: Capture | None = None
         self.channels = ()
+        self.hidden: frozenset[int] = frozenset()  # 隐藏的通道仍保留在样本表中。
         self.selected: Sample | None = None
         self.follow = True
         self.timebase_us = DEFAULT_TIMEBASE_US
@@ -118,8 +119,6 @@ class Timeline(tk.Canvas):
         self._hover = None
         self._cursor_key = None
         self._cursor_items = {}
-        self._legend_key = None
-        self._legend_layout = []
         self._drawn = None
         self._waveform = Waveform()
         self._items = {}
@@ -158,6 +157,12 @@ class Timeline(tk.Canvas):
         self.follow = True
         self.selected = None
         self.changed()
+
+    def set_hidden(self, indices):
+        hidden = frozenset(indices)
+        if hidden != self.hidden:
+            self.hidden = hidden
+            self.changed()
 
     def fit_x(self, timebase_us=None):
         bounds = self.capture.bounds() if self.capture else None
@@ -335,37 +340,6 @@ class Timeline(tk.Canvas):
                 self.tag_raise(layer)
             self._stack_changed = False
 
-    def _draw_legend(self, channels, left, right, y):
-        # 有效宽度或通道变化时才重算截断与换行，采样期间复用文字宽度。
-        available = right - left
-        key = channels, available
-        if key != self._legend_key:
-            self._legend_key = key
-            self._legend_layout = []
-            x, dy = 0, 0
-            row_height = self._legend_font.metrics("linespace") + 2
-            max_label_width = min(190, available - 37)
-            for channel in channels:
-                name = channel.name
-                name_width = self._legend_font.measure(name)
-                if name_width > max_label_width:
-                    name = name[:40] + "…"
-                    name_width = self._legend_font.measure(name)
-                    while len(name) > 1 and name_width > max_label_width:
-                        name = name[:-2] + "…"
-                        name_width = self._legend_font.measure(name)
-                item_width = 37 + name_width
-                if x + item_width > available and x:
-                    x, dy = 0, dy + row_height
-                self._legend_layout.append((x, dy, name))
-                x += item_width
-        for index, (x, dy, name) in enumerate(self._legend_layout):
-            self._paint(("legend_line", index), "line", "legend", left + x, y + dy, left + x + 20, y + dy,
-                        fill=COLORS[index], width=2)
-            self._paint(("legend_text", index), "text", "legend", left + x + 25, y + dy,
-                        text=name, anchor="w", fill=INK, font=self._legend_font)
-        return y + (self._legend_layout[-1][1] if self._legend_layout else 0)
-
     def draw(self):
         width, height = self.winfo_width(), self.winfo_height()
         if width >= 200:
@@ -394,7 +368,7 @@ class Timeline(tk.Canvas):
         visible_end = min(bounds[1], end) if bounds else None
         channels = capture.channels if capture else self.channels
         state = (width, height, visible_end, id(capture), channels, self.start, self.span,
-                 self.timebase_us, self.y_view)
+                 self.timebase_us, self.y_view, self.hidden)
         if state == self._drawn:
             # 只有鼠标在移动时单独更新读数，免去重画坐标和波形。
             self._draw_cursor()
@@ -408,16 +382,26 @@ class Timeline(tk.Canvas):
             self._draw_cursor()
             return
 
-        curves, low, high = [], math.inf, -math.inf
+        curves = []
         if bounds:
             # 约 3 个屏幕像素为一列，各通道在该列共用时间分桶并保留峰值。
             column_us = max(1, math.ceil(self.span / (width // 3)))
-            curves, low, high = self._waveform.curves(capture, self.start, min(last, end), column_us)
+            curves, _, _ = self._waveform.curves(capture, self.start, min(last, end), column_us)
+        low, high = math.inf, -math.inf
+        for index, curve in enumerate(curves):
+            if index in self.hidden:
+                continue
+            for segment in curve:
+                for _, value in segment:
+                    if value < low:
+                        low = value
+                    if value > high:
+                        high = value
         axis_line = self._axis_font.metrics("linespace")
         legend_line = self._legend_font.metrics("linespace")
         legend_y = 2 + legend_line // 2
         bottom = height - axis_line - 11
-        divisions = max(2, (bottom - legend_line - axis_line) // 48)
+        divisions = max(2, (bottom - axis_line) // 48)
         if math.isfinite(low):
             # 自动量程只扩大不缩小，窗口滑过历史峰值时保持当前纵轴范围。
             if self._auto_extents is None:
@@ -445,8 +429,8 @@ class Timeline(tk.Canvas):
             self._finish_frame()
             self._draw_cursor()
             return
-        last_legend_y = self._draw_legend(channels, left, right, legend_y)
-        top = last_legend_y + (legend_line + axis_line) // 2 + 2
+        visible_channels = [index for index in range(len(channels)) if index not in self.hidden]
+        top = 4
         if bottom <= top:
             self._finish_frame()
             self._draw_cursor()
@@ -502,7 +486,9 @@ class Timeline(tk.Canvas):
         self._paint("axes", "line", "scales", left, top, left, bottom, right, bottom, fill="#9CB2C5")
 
         for index, curve in enumerate(curves):
-            color = COLORS[index]
+            if index in self.hidden:
+                continue
+            color = COLORS[index % len(COLORS)]
             visible = (points for segment in curve for points in
                        ((segment,) if self.y_view is None else _clip_curve(segment, y_min, y_max)))
             for slot, points in enumerate(visible):
@@ -522,8 +508,12 @@ class Timeline(tk.Canvas):
                     self._paint(("dot", index, slot), "oval", "waves",
                                 x - 2, dot_y - 2, x + 2, dot_y + 2, fill=color, outline="")
 
-        if not any(curves):
-            message = "当前时间范围内无有效样本" if bounds else "等待采样"
+        visible_curves = [curve for index, curve in enumerate(curves) if index not in self.hidden]
+        if not any(visible_curves):
+            if bounds and channels and not visible_channels:
+                message = "未选择显示变量"
+            else:
+                message = "当前时间范围内无有效样本" if bounds else "等待采样"
             item = self._paint("message", "text", "overlay", (left + right) / 2, (top + bottom) / 2,
                                text=message, fill=MUTED, font=("Microsoft YaHei UI", 10))
             # 保留空图网格，只在提示文字下方遮住网格线。
@@ -540,7 +530,8 @@ class Timeline(tk.Canvas):
         shown = pinned if pinned and start <= pinned.time_us <= end else None
         row = hovered or shown
         limits = self.y_view or self._auto_y
-        key = (row, pinned, hovered, self._plot_x, self._plot_y, self._plot_time, limits) if row and self._plot_y else None
+        key = ((row, pinned, hovered, self._plot_x, self._plot_y, self._plot_time, limits, self.hidden)
+               if row and self._plot_y else None)
         if key == self._cursor_key:
             return
         self._cursor_key = key
@@ -590,6 +581,8 @@ class Timeline(tk.Canvas):
 
         marks = []
         for index, value in enumerate(row.values):
+            if index in self.hidden:
+                continue
             y = None if value is None or not math.isfinite(value) or not low <= value <= high else (
                 bottom - (value - low) * (bottom - top) / (high - low))
             # 手动缩放后仍显示超出纵轴范围的数值，实际落点只在图内绘制。
@@ -606,7 +599,7 @@ class Timeline(tk.Canvas):
             last = bottom - height / 2 - remaining * pitch
             center = min(last, max(wanted, previous + pitch))
             previous = center
-            color = COLORS[index]
+            color = COLORS[index % len(COLORS)]
             if y is not None:
                 paint(("leader", index), "line", x, y, x0 if on_right else x1, center, fill=color)
                 paint(("dot", index), "oval", x - 3, y - 3, x + 3, y + 3, fill=color, outline="white")

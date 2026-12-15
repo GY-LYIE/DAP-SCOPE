@@ -1,5 +1,6 @@
 import csv
 import ctypes
+import os
 import queue
 from datetime import datetime
 import sys
@@ -89,6 +90,10 @@ class App:
         self._frame_timer_api = None
         self._rendered_cursor = None
         self._shown_channels = None
+        self._hidden_channels: set[str] = set()
+        self._channel_vars = []
+        self._history_hidden: set[int] = set()
+        self._history_var_vars = []
         # CSV 回放页独立保存当前文件、文件列表与样本表状态。
         self.history_capture: Capture | None = None
         self._history_loaded_path: Path | None = None
@@ -152,7 +157,6 @@ class App:
         banner = tk.Frame(self.root, bg=NAVY)
         banner.pack(fill="x")
         label(banner, "DAP Scope", 22, "white", bold=True).pack(side="left", padx=(22, 13), pady=10)
-        label(banner, "SWD 变量采样", 10, "#C1D9E7").pack(side="left", pady=(6, 0))
         label(banner, color="#A6E8D9", bold=True, textvariable=self.status).pack(side="right", padx=23)
         # 页签放在标题与状态之间，完全使用现有标题栏高度。
         navigation = tk.Frame(banner, bg=NAVY)
@@ -353,12 +357,18 @@ class App:
         card.pack(fill="both", expand=True)
         content = tk.Frame(card, bg="white")
         content.pack(fill="both", expand=True, padx=12, pady=11)
-        label(content, "历史数据", 12, bold=True).pack(anchor="w", pady=(0, 8))
+        content.grid_columnconfigure(0, weight=1)
+        content.grid_rowconfigure(1, weight=1, uniform="history_split")
+        content.grid_rowconfigure(3, weight=1, uniform="history_split")
+        label(content, "历史数据", 12, bold=True).grid(row=0, column=0, sticky="w", pady=(0, 8))
         actions = tk.Frame(content, bg="white")
-        actions.pack(side="bottom", fill="x", pady=(7, 0))
-        ttk.Button(actions, text="导入 CSV…", command=self._import_history_csv).pack(fill="x")
+        actions.grid(row=4, column=0, sticky="ew", pady=(7, 0))
+        ttk.Button(actions, text="导入 CSV…", command=self._import_history_csv).pack(
+            side="left", fill="x", expand=True)
+        ttk.Button(actions, text="打开文件夹", command=self._open_history_dir).pack(
+            side="right", padx=(5, 0))
         list_frame = tk.Frame(content, bg="white")
-        list_frame.pack(fill="both", expand=True)
+        list_frame.grid(row=1, column=0, sticky="nsew")
         self.history_list = tk.Listbox(list_frame, font=(FONT, 9), activestyle="none",
                                        relief="flat", highlightthickness=1,
                                        highlightbackground=BORDER, selectbackground="#DCEFEA",
@@ -369,6 +379,22 @@ class App:
         scroll.pack(side="right", fill="y")
         self.history_list.pack(side="left", fill="both", expand=True)
         self.history_list.bind("<<ListboxSelect>>", self._history_selected)
+        vars_label = label(content, "变量", 9, MUTED, anchor="w")
+        vars_label.grid(row=2, column=0, sticky="ew", pady=(8, 2))
+        vars_panel = tk.Frame(content, bg="white", highlightthickness=1, highlightbackground=BORDER)
+        vars_panel.grid(row=3, column=0, sticky="nsew")
+        self.history_vars_canvas = tk.Canvas(vars_panel, bg="white", highlightthickness=0, height=120)
+        vars_scroll = ttk.Scrollbar(vars_panel, orient="vertical", command=self.history_vars_canvas.yview)
+        self.history_vars_canvas.configure(yscrollcommand=vars_scroll.set)
+        vars_scroll.pack(side="right", fill="y")
+        self.history_vars_canvas.pack(side="left", fill="both", expand=True)
+        self.history_vars_rows = tk.Frame(self.history_vars_canvas, bg="white")
+        vars_window = self.history_vars_canvas.create_window((0, 0), window=self.history_vars_rows, anchor="nw")
+        self.history_vars_rows.bind("<Configure>", lambda _event: self.history_vars_canvas.configure(
+            scrollregion=self.history_vars_canvas.bbox("all")))
+        self.history_vars_canvas.bind("<Configure>", lambda event: self.history_vars_canvas.itemconfigure(
+            vars_window, width=event.width))
+        self.history_vars_canvas.bind("<MouseWheel>", self._scroll_history_vars)
 
         workspace = tk.Frame(self.history_tab, bg=PAGE)
         workspace.grid(row=0, column=1, sticky="nsew")
@@ -428,6 +454,7 @@ class App:
             widget.bind("<MouseWheel>", self._history_wheel_samples)
         self.history_table.bind("<<TreeviewSelect>>", self._history_table_selected)
         self._history_table_columns(())
+        self._show_history_variables(())
 
     def _device_layout(self):
         header = panel(self.device_tab)
@@ -624,8 +651,10 @@ class App:
 
     def _show_channels(self, channels):
         self._shown_channels = self.timeline.channels = channels
+        self._hidden_channels &= {channel.name for channel in channels}
         self.channel_count.configure(text=f"{len(channels)} / {MAX_CHANNELS}")
         self._edit_buttons.clear()
+        self._channel_vars.clear()
         for child in self.channel_rows.winfo_children():
             child.destroy()
         if not channels:
@@ -634,15 +663,45 @@ class App:
         for index, channel in enumerate(channels):
             row = tk.Frame(self.channel_rows, bg="white", highlightbackground=BORDER, highlightthickness=1)
             row.pack(fill="x", pady=(0, 3))
-            tk.Frame(row, bg=COLORS[index], width=4).pack(side="left", fill="y")
+            color_strip = tk.Frame(row, bg=COLORS[index], width=4)
+            color_strip.pack(side="left", fill="y")
             button = ttk.Button(row, text="编辑", width=4, command=lambda i=index: self.edit_channel(index=i))
             button.pack(side="right", padx=3)
             self._edit_buttons.append(button)
+            visible = tk.BooleanVar(value=channel.name not in self._hidden_channels)
+            self._channel_vars.append(visible)
+            check = tk.Checkbutton(row, variable=visible, bg="white", activebackground="white",
+                                   highlightthickness=0, bd=0, padx=0,
+                                   command=lambda n=channel.name, v=visible: self._toggle_channel(n, v))
+            check.pack(side="left", padx=(3, 0))
+            texts = tk.Frame(row, bg="white")
+            texts.pack(side="left", fill="x", expand=True)
             name = channel.name if len(channel.name) < 20 else channel.name[:19] + "…"
-            label(row, name, 9, bold=True, anchor="w").pack(fill="x", padx=6)
-            label(row, f"{channel.kind}  ·  0x{channel.address:08X}", 8, MUTED, anchor="w").pack(fill="x", padx=6)
-            for widget in (row, *row.winfo_children()):
+            label(texts, name, 9, bold=True, anchor="w").pack(fill="x", padx=2)
+            label(texts, f"{channel.kind}  ·  0x{channel.address:08X}", 8, MUTED, anchor="w").pack(fill="x", padx=2)
+            # 除「编辑」按钮外，整行任意位置点击都可切换该通道的显示状态。
+            for widget in (row, color_strip, check, texts, *texts.winfo_children()):
+                widget.configure(cursor="hand2")
+                widget.bind("<Button-1>", lambda _event, n=channel.name, v=visible:
+                            self._click_channel_row(n, v))
                 widget.bind("<MouseWheel>", self._scroll_channels)
+        self._apply_channel_visibility()
+
+    def _click_channel_row(self, name, variable):
+        variable.set(not variable.get())
+        self._toggle_channel(name, variable)
+        return "break"
+
+    def _toggle_channel(self, name, variable):
+        if variable.get():
+            self._hidden_channels.discard(name)
+        else:
+            self._hidden_channels.add(name)
+        self._apply_channel_visibility()
+
+    def _apply_channel_visibility(self):
+        hidden = {index for index, channel in enumerate(self.channels) if channel.name in self._hidden_channels}
+        self.timeline.set_hidden(hidden)
 
     def scan(self):
         # 程序启动后立即枚举真实探针，插拔后可手动重新扫描。
@@ -1270,6 +1329,13 @@ class App:
         if path != self._history_loaded_path:
             self._open_history_csv(path)
 
+    def _open_history_dir(self):
+        try:
+            CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
+            os.startfile(CAPTURE_DIR)
+        except (OSError, AttributeError) as exc:
+            messagebox.showerror("无法打开文件夹", str(exc), parent=self.root)
+
     def _import_history_csv(self):
         chosen = filedialog.askopenfilename(
             parent=self.root, title="导入 CSV",
@@ -1297,6 +1363,7 @@ class App:
         self.history_timeline.set_capture(capture)
         self.history_timeline.fit_x(HISTORY_TIMEBASE_US)
         self._history_table_columns(capture.channels)
+        self._show_history_variables(capture.channels)
         stats = capture.stats()
         self.history_metrics.configure(
             text=f"{path.name}  ·  {stats.count:,} 行  ·  {len(capture.channels)} 通道")
@@ -1329,6 +1396,39 @@ class App:
             self.history_table.heading(key, text=name, anchor="w")
             self.history_table.column(key, width=width, minwidth=width,
                                       stretch=key.startswith("ch"), anchor="w")
+
+    def _show_history_variables(self, channels):
+        for child in self.history_vars_rows.winfo_children():
+            child.destroy()
+        self._history_var_vars.clear()
+        self._history_hidden = set()
+        self.history_timeline.set_hidden(())
+        if not channels:
+            label(self.history_vars_rows, "加载 CSV 后显示变量", 9, MUTED).pack(anchor="w", padx=4, pady=4)
+            return
+        for index, channel in enumerate(channels):
+            visible = tk.BooleanVar(value=True)
+            self._history_var_vars.append((visible, index))
+            color = COLORS[index % len(COLORS)]
+            check = tk.Checkbutton(
+                self.history_vars_rows, text=channel.name, variable=visible,
+                bg="white", activebackground="white", anchor="w", font=(FONT, 9),
+                fg=color, activeforeground=color, selectcolor="white",
+                highlightthickness=0, bd=0, padx=2,
+                command=lambda i=index, v=visible: self._toggle_history_channel(i, v))
+            check.pack(anchor="w", fill="x")
+            check.bind("<MouseWheel>", self._scroll_history_vars)
+
+    def _toggle_history_channel(self, index, variable):
+        if variable.get():
+            self._history_hidden.discard(index)
+        else:
+            self._history_hidden.add(index)
+        self.history_timeline.set_hidden(self._history_hidden)
+
+    def _scroll_history_vars(self, event):
+        self.history_vars_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+        return "break"
 
     def _history_table_selected(self, _event):
         picked = self.history_table.selection()

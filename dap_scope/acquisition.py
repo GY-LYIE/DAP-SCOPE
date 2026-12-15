@@ -172,7 +172,7 @@ def _parse_channel_header(text: str, index: int) -> Channel:
         except ValueError:
             pass
     # 非本程序导出的列按通用浮点通道处理，仍可使用游标与样本表。
-    return Channel(cleaned or f"CH{index + 1}", index, "f32")
+    return Channel(cleaned or f"变量{index + 1}", index, "f32")
 
 
 def _parse_cell(text: str, kind: str):

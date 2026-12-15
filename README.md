@@ -89,7 +89,7 @@ The time base dropdown (`Time / Div`) sets the duration between major ticks. Wit
 | Fit Time Axis | Show the full time range of retained samples. |
 | Fit Value Axis | Clear the accumulated automatic range and refit the value axis to the current view. |
 
-All channels are overlaid on one plot. Waveforms and legend swatches use solid lines in distinct colors; waveform lines are 1 px wide and cursor value badges have a 2 px border. The automatic value axis only expands: it grows when a sample's minimum or maximum exceeds the current range and never shrinks when older peaks scroll out. Click **Fit Value Axis** to refit to the current view. After manual zoom or pan, the selected value range is kept. When channel ranges differ greatly, small curves may appear compressed. Select a sample to read every channel's value in the sample table.
+All channels are overlaid on one plot with distinct line colors and no channel legend above the plot; waveform lines are 1 px wide and cursor value badges have a 2 px border. Each channel row and each Curve Redraw variable has a checkbox; click anywhere on a sampling channel row except the Edit button to toggle it. Unchecking hides that variable's curve and cursor readout while it is still sampled and kept in the sample table. The automatic value axis only expands: it grows when a sample's minimum or maximum exceeds the current range and never shrinks when older peaks scroll out. Click **Fit Value Axis** to refit to the current view. After manual zoom or pan, the selected value range is kept. When channel ranges differ greatly, small curves may appear compressed. Select a sample to read every channel's value in the sample table.
 
 ### Adding Variables from ELF/AXF
 
@@ -105,8 +105,9 @@ Supported today: scalars and byte-addressable members at fixed addresses. Stack 
 
 The Curve Redraw tab sits between Sampling and Device Details. On this page the sampling settings and channels sidebar is hidden and replaced by the History Data list:
 
-- The list shows CSV files in `captures/`; click one to load and redraw it. Files saved elsewhere with Save As or imported during the session are also listed.
-- **Import CSV…** loads a CSV from any location. The app's exported format is supported, as are external CSVs containing a `time_us` column and numeric columns.
+- The History Data pane is split evenly top and bottom: the upper file list shows CSV files in `captures/` (click to load and redraw; files saved elsewhere with Save As or imported during the session are also listed); the lower Variable list shows variable names recognized from the current CSV, named `变量1`, `变量2`, etc. when no name is identified.
+- Uncheck a variable to hide its curve and cursor readout.
+- **Import CSV…** loads a CSV from any location; **Open Folder** beside it opens the `captures/` history data directory in the system file manager.
 - The timeline is above the sample table on the right, with hover/pinned cursor, two-way table navigation, zoom/pan, Follow Latest, Fit Value Axis, and Fit Time Axis.
 - Files open at `50 ms / Div` starting from the first sample; the timeline retains every sample in the file.
 
