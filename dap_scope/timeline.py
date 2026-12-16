@@ -4,7 +4,7 @@ import tkinter as tk
 from itertools import pairwise
 from tkinter import font as tk_font
 
-from .acquisition import Capture, Sample
+from .acquisition import Capture, ColumnarCapture, Sample
 from .theme import FONT, Theme, get_theme
 from .waveform import Waveform
 
@@ -101,7 +101,7 @@ class Timeline(tk.Canvas):
         self.theme = theme or get_theme()
         super().__init__(parent, bg=self.theme.canvas_bg, highlightthickness=0, cursor="crosshair")
         self.changed = changed
-        self.capture: Capture | None = None
+        self.capture: Capture | ColumnarCapture | None = None
         self.channels = ()
         self.hidden: frozenset[int] = frozenset()  # 隐藏的通道仍保留在样本表中。
         self.selected: Sample | None = None
@@ -156,7 +156,7 @@ class Timeline(tk.Canvas):
         self._stack_changed = False
         self.changed()
 
-    def set_capture(self, capture: Capture):
+    def set_capture(self, capture: Capture | ColumnarCapture):
         self.capture = capture
         self.selected = None
         self.follow = True

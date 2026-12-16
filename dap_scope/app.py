@@ -10,8 +10,8 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, font as tk_font, messagebox, ttk
 
-from .acquisition import (FORMATS, MAX_CHANNELS, Capture, Channel, RTTField, capture_filename,
-                          load_csv)
+from .acquisition import (FORMATS, MAX_CHANNELS, Capture, Channel, ColumnarCapture, RTTField,
+                          capture_filename, load_csv)
 from .device_details import DeviceDetails, read_device_details
 from .firmware import (find_symbol_address, firmware_stamp, load_frame_structures, load_symbols,
                        relink_channels)
@@ -20,8 +20,9 @@ from .rtt import RTTConfig
 from .sampling_process import SamplingProcess
 from .settings import (BUFFER_ROW_OPTIONS, CAPTURE_DIR, CHANNEL_SETTINGS, DEFAULT_BUFFER_ROWS,
                        RTTSettings, load_archive_overflow, load_buffer_rows,
-                       load_firmware_stamp, load_rtt_settings, load_settings,
-                       load_skip_delete_confirm, load_swd_clock, load_theme, save_settings)
+                       load_firmware_stamp, load_history_last_file, load_history_timebase,
+                       load_rtt_settings, load_settings, load_skip_delete_confirm,
+                       load_swd_clock, load_theme, save_settings)
 from .theme import FONT, THEME_ROLES, THEMES, Theme, get_theme
 from .timeline import COLORS, TIMEBASE_US, Timeline, display_value, short_time, timebase_label
 from .widgets import (PARENT_BG, RoundedButton, RoundedPanel, checkbox_images, theme_widget,
@@ -136,12 +137,27 @@ class App:
         self._history_hidden: set[int] = set()
         self._history_var_vars = []
         # CSV 回放页独立保存当前文件、文件列表与样本表状态。
-        self.history_capture: Capture | None = None
+        self.history_capture: Capture | ColumnarCapture | None = None
         self._history_loaded_path: Path | None = None
         self._history_loading_path: Path | None = None
         self._history_load_token = 0
+        self._history_load_cancel: threading.Event | None = None
+        self._exporting = False
+        self._export_token = 0
         self._history_files: list[Path] = []
+        self._history_all_files: list[Path] = []
         self._extra_csvs: list[Path] = []
+        loaded_history = load_history_last_file(settings_path)
+        self._history_last_file = loaded_history.resolve() if loaded_history is not None else None
+        loaded_timebase = load_history_timebase(settings_path)
+        self.history_timebase_us = (loaded_timebase if loaded_timebase in TIMEBASE_US
+                                    else HISTORY_TIMEBASE_US)
+        self._history_restore_done = False
+        self._history_rename_entry = None
+        self._history_rename_var = None
+        self._history_rename_path = None
+        self._history_rename_index = None
+        self._history_search_focused = False
         self._history_table_rows = {}
         self._history_table_key = None
         self._history_sample_start = None
@@ -156,6 +172,8 @@ class App:
         self._poll()
         self._sample_tick()
         self._request_frame()
+        if self._history_last_file is not None:
+            self.root.after(0, self._restore_history_last_file)
 
     def _style(self):
         theme = self.theme
@@ -308,6 +326,7 @@ class App:
             self._refresh_device_tab()
         elif page == "history":
             self._refresh_history_files()
+            self._restore_history_last_file()
         self._request_frame()
 
     def _cycle_page(self, _event):
@@ -572,7 +591,7 @@ class App:
         content.pack(fill="both", expand=True, padx=12, pady=11)
         content.grid_columnconfigure(0, weight=1)
         content.grid_rowconfigure(1, weight=1, uniform="history_split")
-        content.grid_rowconfigure(3, weight=1, uniform="history_split")
+        content.grid_rowconfigure(4, weight=1, uniform="history_split")
         files_header = themed_frame(content, theme, "card")
         files_header.grid(row=0, column=0, sticky="ew", pady=(0, 8))
         label(files_header, "历史数据", 12, bold=True).pack(side="left")
@@ -581,7 +600,7 @@ class App:
                                                    command=self._delete_history_csv)
         self.history_delete_button.pack(side="right")
         actions = themed_frame(content, theme, "card")
-        actions.grid(row=4, column=0, sticky="ew", pady=(7, 0))
+        actions.grid(row=5, column=0, sticky="ew", pady=(7, 0))
         actions.columnconfigure(0, weight=1, uniform="history_actions")
         actions.columnconfigure(1, weight=1, uniform="history_actions")
         RoundedButton(actions, text="导入 CSV", theme=theme, takefocus=0,
@@ -600,21 +619,48 @@ class App:
         theme_widget(self.history_list, theme, background="input_bg", foreground="ink",
                      selectbackground="select_bg", selectforeground="ink",
                      highlightbackground="border", highlightcolor="border")
-        scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self.history_list.yview)
+        self._history_list_frame = list_frame
+        scroll = ttk.Scrollbar(list_frame, orient="vertical", command=self._history_list_scroll)
         self.history_list.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         self.history_list.pack(side="left", fill="both", expand=True)
         self.history_list.bind("<<ListboxSelect>>", self._history_selected)
         self.history_list.bind("<Double-Button-1>", self._history_double_click)
+        self.history_list.bind("<Button-1>", self._history_list_click, add="+")
+        self.history_list.bind("<Configure>", self._history_list_configure, add="+")
+        self.history_list.bind("<MouseWheel>", self._history_list_wheel, add="+")
+        self.history_list.bind("<Delete>", self._history_key_delete)
+        self.history_list.bind("<KP_Delete>", self._history_key_delete)
+        self.history_list.bind("<F2>", self._history_key_rename)
+        self.history_list.bind("<Control-a>", self._history_select_all)
+        self.history_list.bind("<Control-A>", self._history_select_all)
+        # 搜索框位于历史列表与变量列表之间，按文件名实时筛选。
+        search_frame = themed_frame(content, theme, "card")
+        search_frame.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        self.history_search_var = tk.StringVar()
+        self.history_search_entry = ttk.Entry(search_frame, textvariable=self.history_search_var,
+                                               font=(FONT, 9))
+        self.history_search_entry.pack(fill="x")
+        self.history_search_hint = theme_widget(
+            tk.Label(search_frame, text="搜索文件名…", font=(FONT, 9), anchor="w"),
+            theme, background="input_bg", foreground="muted")
+        self.history_search_hint.place(x=9, rely=0.5, anchor="w")
+        self.history_search_hint.bind("<Button-1>", self._focus_history_search)
+        self.history_search_entry.bind("<FocusIn>", self._history_search_focus_in)
+        self.history_search_entry.bind("<FocusOut>", self._history_search_focus_out)
+        self.history_search_entry.bind("<Escape>", self._clear_history_search)
+        self.history_search_entry.bind("<Control-a>", self._history_search_select_all)
+        self.history_search_entry.bind("<Control-A>", self._history_search_select_all)
+        self.history_search_var.trace_add("write", self._history_search_changed)
         vars_header = themed_frame(content, theme, "card")
-        vars_header.grid(row=2, column=0, sticky="ew", pady=(8, 2))
+        vars_header.grid(row=3, column=0, sticky="ew", pady=(8, 2))
         label(vars_header, "变量", 9, "muted", anchor="w").pack(side="left")
         self.history_select_button = RoundedButton(vars_header, text="全选", width=7, style="TButton",
                                                    theme=theme, state="disabled", takefocus=0,
                                                    command=self._toggle_all_history_variables)
         self.history_select_button.pack(side="right")
         vars_panel = themed_frame(content, theme, "card", highlight="border")
-        vars_panel.grid(row=3, column=0, sticky="nsew")
+        vars_panel.grid(row=4, column=0, sticky="nsew")
         self.history_vars_canvas = theme_widget(
             tk.Canvas(vars_panel, bg=theme.card, highlightthickness=0, height=120),
             theme, background="card")
@@ -641,8 +687,9 @@ class App:
         graph.pack(fill="both", expand=True, padx=12, pady=(0, 10))
         graph.columnconfigure(0, weight=1)
         graph.rowconfigure(0, weight=1)
-        self.history_timeline = Timeline(graph, self._request_frame, theme)
+        self.history_timeline = Timeline(graph, self._history_timeline_changed, theme)
         self.history_timeline.grid(row=0, column=0, sticky="nsew")
+        self.history_timeline.fit_x(self.history_timebase_us)
         time_scroll = ttk.Scrollbar(graph, orient="horizontal", command=self.history_timeline.scroll_x)
         time_scroll.grid(row=1, column=0, sticky="ew")
         value_scroll = ttk.Scrollbar(graph, orient="vertical", command=self.history_timeline.scroll_y)
@@ -2053,12 +2100,18 @@ class App:
 
     def close(self):
         self.closing = True
+        if self._history_load_cancel is not None:
+            self._history_load_cancel.set()
         self._persist_rtt_settings()
         if self.reading_device:
             # 详情线程在关闭 SWD／USB 后才会送回结果，等待现有轮询完成关闭。
             self._sync_controls()
             return
         if self.sampling is None:
+            if self._exporting:
+                # 等待后台 CSV 写入完成，避免退出时留下不完整文件。
+                self.root.after(50, self.close)
+                return
             if self._frame_pending:
                 # 时钟线程可能正在向 Tk 投递事件，等本次投递结束后再销毁窗口。
                 self.root.after(10, self.close)
@@ -2116,14 +2169,36 @@ class App:
                     return
                 self.device_info = data
                 self._show_device_details()
+            elif event == "history_started":
+                token, path, capture, add_extra = data
+                if token != self._history_load_token or self.closing:
+                    continue
+                # 先显示已解析的首批数据，剩余部分继续在后台静默加载。
+                self._apply_history_capture(path, capture)
+                self.history_metrics.configure(text=f"{path.name}  ·  正在加载…")
+                continue
             elif event == "history_loaded":
                 token, path, capture, error, add_extra = data
                 if token != self._history_load_token or self.closing:
                     continue
                 self._history_loading_path = None
+                self._history_load_cancel = None
                 if error is not None:
-                    self._refresh_history_files()
+                    if capture is not None and self.history_capture is capture:
+                        self._update_history_metrics()
+                    else:
+                        self._refresh_history_files()
                     messagebox.showerror("无法打开 CSV", f"{path}\n{error}", parent=self.root)
+                elif capture is not None and self.history_capture is capture:
+                    # 渐进加载已完成，保留当前视图并补齐统计、样本表与进度条范围。
+                    if (add_extra and path.parent != CAPTURE_DIR.resolve()
+                            and path not in self._extra_csvs):
+                        self._extra_csvs.append(path)
+                    self._update_history_metrics()
+                    self._refresh_history_samples()
+                    if add_extra:
+                        self._refresh_history_files(select=path)
+                    self._request_frame()
                 else:
                     if (add_extra and path.parent != CAPTURE_DIR.resolve()
                             and path not in self._extra_csvs):
@@ -2131,6 +2206,25 @@ class App:
                     self._apply_history_capture(path, capture)
                     if add_extra:
                         self._refresh_history_files(select=path)
+                continue
+            elif event == "export_done":
+                token, capture, path, error = data
+                if token != self._export_token:
+                    continue
+                self._exporting = False
+                if error is not None:
+                    if self.closing:
+                        self.detail.set(f"保存失败 · {error}")
+                    else:
+                        messagebox.showerror("保存失败", error, parent=self.root)
+                else:
+                    if capture is self.capture:
+                        self._capture_path = path
+                    if path.parent != CAPTURE_DIR.resolve() and path not in self._extra_csvs:
+                        self._extra_csvs.append(path)
+                    self.detail.set(f"已保存 {path.name}")
+                    self._refresh_history_files()
+                self._refresh_samples()
             elif event == "capture":
                 self.capture = data
                 self._capture_path = None
@@ -2331,7 +2425,7 @@ class App:
         if self._sample_start is not None:
             self._sample_start = start
         self._sample_view = (first, start, length)
-        export_state = "normal" if length else "disabled"
+        export_state = "normal" if length and not self._exporting else "disabled"
         self.save_button.configure(state=export_state)
         self.save_as_button.configure(state=export_state)
         if not length:
@@ -2356,7 +2450,7 @@ class App:
 
     def save_csv(self):
         capture = self.capture
-        if not capture or not capture.bounds():
+        if not capture or not capture.bounds() or self._exporting:
             return
         # 保存总是按来源与时间戳命名写入 captures 目录，不覆盖其他文件。
         now = datetime.now()
@@ -2369,7 +2463,7 @@ class App:
 
     def save_csv_as(self):
         capture = self.capture
-        if not capture or not capture.bounds():
+        if not capture or not capture.bounds() or self._exporting:
             return
         try:
             CAPTURE_DIR.mkdir(parents=True, exist_ok=True)
@@ -2385,21 +2479,41 @@ class App:
             self._write_csv(capture, Path(chosen).resolve())
 
     def _write_csv(self, capture, path):
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            capture.export(path)
-        except OSError as exc:
-            messagebox.showerror("保存失败", str(exc), parent=self.root)
+        if self._exporting:
             return False
-        self._capture_path = path
-        if path.parent != CAPTURE_DIR.resolve() and path not in self._extra_csvs:
-            self._extra_csvs.append(path)
-        self.detail.set(f"已保存 {path.name}")
-        self._refresh_history_files()
+        self._exporting = True
+        self._export_token += 1
+        token = self._export_token
+        self.save_button.configure(state="disabled")
+        self.save_as_button.configure(state="disabled")
+        self.detail.set(f"正在保存 {path.name}…")
+
+        def write():
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                capture.export(path)
+                error = None
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+            self.messages.put(("export_done", (token, capture, path, error)))
+
+        try:
+            threading.Thread(target=write, name="DAP Scope CSV 保存").start()
+        except RuntimeError as exc:
+            self._exporting = False
+            self._refresh_samples()
+            messagebox.showerror("保存失败", str(exc) or type(exc).__name__, parent=self.root)
+            return False
         return True
 
     def _history_layout_ready(self) -> bool:
         return hasattr(self, "history_list")
+
+    def _history_search_query(self):
+        try:
+            return self.history_search_var.get().strip().casefold()
+        except (AttributeError, tk.TclError):
+            return ""
 
     def _refresh_history_files(self, select=None):
         candidates = []
@@ -2421,7 +2535,11 @@ class App:
             return stamp, path.name.lower()
 
         # 严格按文件创建时间倒序排列，重命名不会改变历史数据的位置。
-        files = sorted(candidates, key=created_key, reverse=True)
+        all_files = sorted(candidates, key=created_key, reverse=True)
+        query = self._history_search_query()
+        files = ([path for path in all_files if query in path.name.casefold()]
+                 if query else all_files)
+        self._history_all_files = all_files
         self._history_files = files
         if not self._history_layout_ready():
             return
@@ -2438,6 +2556,14 @@ class App:
                 self.history_list.selection_set(index)
                 self.history_list.see(index)
         self._sync_history_delete_button()
+        if self._history_rename_entry is not None:
+            try:
+                rename_index = files.index(self._history_rename_path)
+            except ValueError:
+                self._history_rename_close()
+            else:
+                self._history_rename_index = rename_index
+                self._history_rename_place()
 
     def _sync_history_delete_button(self):
         if not hasattr(self, "history_delete_button"):
@@ -2463,70 +2589,240 @@ class App:
         bbox = self.history_list.bbox(index)
         if bbox is None or not bbox[1] <= event.y <= bbox[1] + bbox[3]:
             return "break"
-        self.history_list.selection_clear(0, "end")
-        self.history_list.selection_set(index)
-        self.history_list.activate(index)
-        self._sync_history_delete_button()
-        self._rename_history_csv(self._history_files[index])
+        self._begin_history_rename(index)
         return "break"
 
     def _rename_history_csv(self, path):
-        theme = self.theme
-        window = self._dialog("重命名历史数据", 380, 170)
-        content = themed_frame(window, theme, "card")
-        content.pack(fill="both", expand=True, padx=18, pady=14)
-        label(content, f"为 {path.name} 输入新名称", 9, "muted", anchor="w").pack(fill="x")
-        name_var = tk.StringVar(value=path.stem)
-        entry = ttk.Entry(content, textvariable=name_var, font=(FONT, 10))
-        entry.pack(fill="x", pady=(6, 4))
-        error = label(content, "", 9, "accent", anchor="w")
-        error.pack(fill="x")
-        buttons = themed_frame(content, theme, "card")
-        buttons.pack(fill="x", side="bottom")
+        try:
+            index = self._history_files.index(path)
+        except ValueError:
+            return
+        self._begin_history_rename(index)
 
-        def confirm(_event=None):
-            raw = name_var.get().strip()
-            if not raw:
-                error.configure(text="文件名不能为空。")
-                return
+    def _begin_history_rename(self, index):
+        if self._history_rename_entry is not None:
+            return
+        if not (0 <= index < len(self._history_files)):
+            return
+        path = self._history_files[index]
+        self.history_list.selection_clear(0, "end")
+        self.history_list.selection_set(index)
+        self.history_list.activate(index)
+        self.history_list.see(index)
+        self._sync_history_delete_button()
+        name_var = tk.StringVar(value=path.name)
+        entry = tk.Entry(self._history_list_frame, font=(FONT, 9), relief="flat",
+                         bd=0, highlightthickness=1)
+        theme_widget(entry, self.theme, background="input_bg", foreground="ink",
+                     selectbackground="select_bg", selectforeground="ink",
+                     insertbackground="ink", highlightbackground="input_border",
+                     highlightcolor="input_border")
+        entry.configure(textvariable=name_var)
+        entry.bind("<Return>", self._history_rename_return)
+        entry.bind("<KP_Enter>", self._history_rename_return)
+        entry.bind("<Escape>", self._history_rename_cancel)
+        entry.bind("<FocusOut>", self._history_rename_focus_out)
+        entry.bind("<Control-a>", self._history_rename_select_all)
+        entry.bind("<Control-A>", self._history_rename_select_all)
+        self._history_rename_entry = entry
+        self._history_rename_var = name_var
+        self._history_rename_path = path
+        self._history_rename_index = index
+        self._history_rename_place()
+        entry.focus_set()
+        # 与资源管理器一致：选中文件名主体，保留 .csv 扩展名不被整段替换。
+        end = len(path.name) - 4 if path.name.lower().endswith(".csv") else len(path.name)
+        entry.select_range(0, max(0, end))
+        entry.icursor(max(0, end))
+
+    def _history_rename_place(self):
+        entry = self._history_rename_entry
+        index = self._history_rename_index
+        if entry is None or index is None:
+            return
+        try:
+            bbox = self.history_list.bbox(index)
+        except tk.TclError:
+            return
+        if bbox is None:
+            return
+        x = self.history_list.winfo_x() + bbox[0]
+        y = self.history_list.winfo_y() + bbox[1]
+        width = max(bbox[2], self.history_list.winfo_width() - 2)
+        entry.place(x=x, y=y, width=width, height=bbox[3])
+        entry.lift()
+
+    def _history_rename_close(self):
+        entry = self._history_rename_entry
+        self._history_rename_entry = None
+        self._history_rename_var = None
+        self._history_rename_path = None
+        self._history_rename_index = None
+        if entry is not None:
+            try:
+                entry.destroy()
+            except tk.TclError:
+                pass
+
+    def _history_rename_cancel(self, _event=None):
+        if self._history_rename_entry is None:
+            return "break"
+        path = self._history_rename_path
+        index = self._history_rename_index
+        self._history_rename_close()
+        if path is not None and index is not None and 0 <= index < len(self._history_files):
+            self.history_list.selection_clear(0, "end")
+            self.history_list.selection_set(index)
+            self.history_list.activate(index)
+            self._sync_history_delete_button()
+        return "break"
+
+    def _history_rename_select_all(self, _event=None):
+        entry = self._history_rename_entry
+        if entry is not None:
+            entry.select_range(0, "end")
+            entry.icursor("end")
+        return "break"
+
+    def _history_rename_return(self, _event=None):
+        self._history_rename_finish(cancel_on_error=False)
+        return "break"
+
+    def _history_rename_focus_out(self, _event=None):
+        if self._history_rename_entry is not None:
+            self._history_rename_finish(cancel_on_error=True)
+
+    def _history_rename_finish(self, *, cancel_on_error=False):
+        entry = self._history_rename_entry
+        path = self._history_rename_path
+        if entry is None or path is None:
+            return True
+        raw = self._history_rename_var.get().strip()
+        error = ""
+        target = None
+        if not raw:
+            error = "文件名不能为空。"
+        else:
             name = raw if raw.lower().endswith(".csv") else f"{raw}.csv"
             if (any(ch in name for ch in '<>:"/\\|?*') or any(ord(ch) < 32 for ch in name)
                     or name == ".csv" or name.endswith((".", " "))):
-                error.configure(text="文件名包含无效字符。")
-                return
-            target = path.with_name(name)
-            if target == path:
-                window.destroy()
-                return
-            if target.exists():
-                error.configure(text="同名文件已存在。")
-                return
-            if self._history_loading_path == path:
-                self._cancel_history_load()
-            try:
-                path.rename(target)
-            except OSError as exc:
-                error.configure(text=f"重命名失败：{exc}")
-                return
-            if path in self._extra_csvs:
-                self._extra_csvs[self._extra_csvs.index(path)] = target
-            if self._capture_path == path:
-                self._capture_path = target
-            if self._history_loaded_path == path:
-                self._history_loaded_path = target
-                self._update_history_metrics()
-            window.destroy()
-            self._refresh_history_files(select=target)
-            self.detail.set(f"已重命名为 {target.name}")
+                error = "文件名包含无效字符。"
+            else:
+                target = path.with_name(name)
+                if target != path and target.exists():
+                    error = "同名文件已存在。"
+        if error:
+            if cancel_on_error:
+                self._history_rename_close()
+                self.detail.set(error)
+                self._refresh_history_files(select=path)
+                return False
+            self.detail.set(error)
+            entry.focus_set()
+            return False
+        self._history_rename_close()
+        if target == path:
+            self._refresh_history_files(select=path)
+            return True
+        if self._history_loading_path == path:
+            self._cancel_history_load()
+        try:
+            path.rename(target)
+        except OSError as exc:
+            self.detail.set(f"重命名失败：{exc}")
+            self._refresh_history_files(select=path)
+            return False
+        if path in self._extra_csvs:
+            self._extra_csvs[self._extra_csvs.index(path)] = target
+        if self._capture_path == path:
+            self._capture_path = target
+        if self._history_loaded_path == path:
+            self._history_loaded_path = target
+            self._update_history_metrics()
+        if self._history_last_file == path:
+            self._history_last_file = target
+            self._persist_history_state()
+        self._refresh_history_files(select=target)
+        self.detail.set(f"已重命名为 {target.name}")
+        return True
 
-        RoundedButton(buttons, text="取消", theme=theme, takefocus=0,
-                      command=window.destroy).pack(side="right")
-        RoundedButton(buttons, text="确定", theme=theme, takefocus=0,
-                      command=confirm).pack(side="right", padx=(0, 6))
-        window.bind("<Return>", confirm)
-        entry.focus_set()
-        entry.select_range(0, "end")
-        entry.icursor("end")
+    def _history_list_scroll(self, *args):
+        if self._history_rename_entry is not None:
+            self._history_rename_finish(cancel_on_error=True)
+        self.history_list.yview(*args)
+
+    def _history_list_click(self, _event=None):
+        if self._history_rename_entry is not None:
+            self._history_rename_finish(cancel_on_error=True)
+
+    def _history_list_configure(self, _event=None):
+        if self._history_rename_entry is not None:
+            self._history_rename_place()
+
+    def _history_list_wheel(self, _event=None):
+        if self._history_rename_entry is not None:
+            return "break"
+
+    def _history_key_delete(self, _event=None):
+        if self._history_rename_entry is None:
+            self._delete_history_csv()
+        return "break"
+
+    def _history_key_rename(self, _event=None):
+        if self._history_rename_entry is not None:
+            return "break"
+        picked = self.history_list.curselection()
+        if not picked:
+            return "break"
+        active = self.history_list.index("active")
+        index = active if active in picked else picked[0]
+        self._begin_history_rename(index)
+        return "break"
+
+    def _history_select_all(self, _event=None):
+        count = self.history_list.size()
+        if count:
+            self.history_list.selection_set(0, count - 1)
+            self.history_list.activate(0)
+            self._sync_history_delete_button()
+        return "break"
+
+    def _history_search_changed(self, *_args):
+        self._update_history_search_hint()
+        if self._history_layout_ready():
+            self._refresh_history_files()
+
+    def _update_history_search_hint(self):
+        if not hasattr(self, "history_search_hint"):
+            return
+        show = not self._history_search_focused and not self.history_search_var.get()
+        if show:
+            self.history_search_hint.place(x=9, rely=0.5, anchor="w")
+            self.history_search_hint.lift()
+        else:
+            self.history_search_hint.place_forget()
+
+    def _history_search_focus_in(self, _event=None):
+        self._history_search_focused = True
+        self._update_history_search_hint()
+
+    def _history_search_focus_out(self, _event=None):
+        self._history_search_focused = False
+        self._update_history_search_hint()
+
+    def _focus_history_search(self, _event=None):
+        self.history_search_entry.focus_set()
+        return "break"
+
+    def _clear_history_search(self, _event=None):
+        if self.history_search_var.get():
+            self.history_search_var.set("")
+        return "break"
+
+    def _history_search_select_all(self, _event=None):
+        self.history_search_entry.select_range(0, "end")
+        self.history_search_entry.icursor("end")
+        return "break"
 
     def _delete_history_csv(self):
         picked = self.history_list.curselection()
@@ -2548,6 +2844,7 @@ class App:
             self._cancel_history_load()
         failures = []
         deleted = 0
+        last_file_cleared = False
         for path in paths:
             try:
                 path.unlink()
@@ -2557,8 +2854,13 @@ class App:
             deleted += 1
             if path in self._extra_csvs:
                 self._extra_csvs.remove(path)
+            if path == self._history_last_file:
+                self._history_last_file = None
+                last_file_cleared = True
             if path == self._history_loaded_path:
                 self._clear_history_view()
+        if last_file_cleared:
+            self._persist_history_state()
         if failures:
             messagebox.showerror("删除失败", "\n".join(failures), parent=self.root)
         self._refresh_history_files()
@@ -2579,7 +2881,61 @@ class App:
         self.history_metrics.configure(
             text=f"{path.name}  ·  {stats.count:,} 行  ·  {len(capture.channels)} 通道")
 
+    def _persist_history_state(self):
+        try:
+            save_settings(self.settings_path, self.channels, self.firmware_path,
+                          self._current_rtt_settings(), self._firmware_stamp, self.theme_key,
+                          self.skip_delete_confirm, self.buffer_rows, self._current_clock_text(),
+                          self.archive_overflow,
+                          history_last_file=self._history_last_file,
+                          history_timebase_us=self.history_timebase_us)
+        except OSError:
+            pass
+
+    def _remember_history_file(self, path):
+        path = Path(path).resolve()
+        if self._history_last_file == path:
+            return
+        self._history_last_file = path
+        self._persist_history_state()
+
+    def _history_timeline_changed(self):
+        self._remember_history_timebase()
+        self._request_frame()
+
+    def _remember_history_timebase(self):
+        current = self.history_timeline.timebase_us
+        if current == self.history_timebase_us:
+            return
+        self.history_timebase_us = current
+        self._persist_history_state()
+
+    def _restore_history_last_file(self):
+        if self.closing or self._history_restore_done:
+            return
+        self._history_restore_done = True
+        path = self._history_last_file
+        if path is None or self.history_capture is not None or self._history_loading_path is not None:
+            return
+        try:
+            exists = path.is_file()
+        except OSError:
+            exists = False
+        if not exists:
+            self._history_last_file = None
+            self._persist_history_state()
+            if self._history_layout_ready():
+                self._refresh_history_files()
+            return
+        self._open_history_csv(path, add_extra=True)
+        if self._history_layout_ready():
+            self._refresh_history_files(select=path)
+
     def _cancel_history_load(self):
+        cancel = self._history_load_cancel
+        self._history_load_cancel = None
+        if cancel is not None:
+            cancel.set()
         if self._history_loading_path is None:
             return
         self._history_load_token += 1
@@ -2591,7 +2947,7 @@ class App:
         self._history_loaded_path = None
         self._rendered_history_cursor = None
         self.history_timeline.set_capture(None)
-        self.history_timeline.fit_x(HISTORY_TIMEBASE_US)
+        self.history_timeline.fit_x(self.history_timebase_us)
         self._history_table_columns(())
         self._show_history_variables(())
         self.history_metrics.configure(text="")
@@ -2618,20 +2974,40 @@ class App:
     def _open_history_csv(self, path, *, add_extra=False):
         if self.closing:
             return
+        path = Path(path).resolve()
         # 大 CSV 在后台线程解析，完成后通过轮询队列回到主线程更新界面。
+        previous_cancel = self._history_load_cancel
+        if previous_cancel is not None:
+            previous_cancel.set()
+        cancel = threading.Event()
+        self._history_load_cancel = cancel
         self._history_load_token += 1
         token = self._history_load_token
         self._history_loading_path = path
         self.history_metrics.configure(text=f"{path.name}  ·  正在加载…")
 
+        started = False
+        current_capture = None
+
+        def progress(capture):
+            nonlocal started, current_capture
+            if cancel.is_set():
+                return
+            current_capture = capture
+            if not started:
+                started = True
+                self.messages.put(("history_started", (token, path, capture, add_extra)))
+
         def load():
+            nonlocal current_capture
             try:
-                capture = load_csv(path)
+                capture = load_csv(path, cancel=cancel, progress=progress)
+                current_capture = capture
                 error = None
             except Exception as exc:
-                capture = None
                 error = str(exc) or type(exc).__name__
-            self.messages.put(("history_loaded", (token, path, capture, error, add_extra)))
+            self.messages.put(
+                ("history_loaded", (token, path, current_capture, error, add_extra)))
 
         try:
             threading.Thread(target=load, name="DAP Scope CSV 加载", daemon=True).start()
@@ -2643,9 +3019,10 @@ class App:
     def _apply_history_capture(self, path, capture):
         self.history_capture = capture
         self._history_loaded_path = path
+        self._remember_history_file(path)
         self._rendered_history_cursor = None
         self.history_timeline.set_capture(capture)
-        self.history_timeline.fit_x(HISTORY_TIMEBASE_US)
+        self.history_timeline.fit_x(self.history_timebase_us)
         self._history_table_columns(capture.channels)
         self._show_history_variables(capture.channels)
         self._update_history_metrics()

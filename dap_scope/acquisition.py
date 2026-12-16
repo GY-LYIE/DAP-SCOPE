@@ -1,15 +1,15 @@
 import bisect
 import csv
-import io
+import queue
 import re
 import struct
 import threading
 import time
+from array import array
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
-from operator import attrgetter
 from statistics import median
 from typing import Protocol
 
@@ -98,15 +98,29 @@ def _csv_labels(channels: tuple[Channel | RTTField, ...]) -> list[str]:
 
 
 class Capture:
+    """实时采样环形缓冲：按列保存数组，满容量后覆盖最旧行。"""
+
     def __init__(self, channels: tuple[Channel, ...], rate_hz: int | None, source: str,
                  maxlen: int | None = BUFFER_ROWS, *, archive_dir=None):
+        if maxlen is not None and maxlen < 0:
+            raise ValueError("maxlen 不能为负数。")
         self.channels = channels
         self.rate_hz = rate_hz
         self.source = source
-        self._rows = deque(maxlen=maxlen)
+        self._capacity = maxlen
+        self._length = 0
+        self._head = 0
+        self._sequences = array("q")
+        self._times = array("q")
+        self._read_us = array("q")
+        self._missed_before = array("q")
+        self._value_columns = [array("d") if channel.kind == "f32" else array("q")
+                               for channel in channels]
+        self._valid_columns = [bytearray() for _ in channels]
+        self._empty_values = [0.0 if channel.kind == "f32" else 0 for channel in channels]
         self._lock = threading.Lock()
         self._count = self._missed = self._read_errors = self._first_us = 0
-        # 启用后，环形缓冲将被挤出的旧样本按顺序追加到 captures/ 下的 CSV。
+        # 启用后，被挤出的旧样本经有界队列交给后台线程按顺序写入 CSV。
         self._archive_dir = archive_dir
         self._archive_file = None
         self._archive_writer = None
@@ -114,9 +128,129 @@ class Capture:
         self._archive_error = ""
         self._archive_last_sequence: int | None = None
         self._archive_closed = False
+        self._archive_closing = False
+        self._archive_queued_sequence: int | None = None
+        self._archive_lock = threading.Lock()
+        self._archive_queue = queue.Queue(maxsize=256) if archive_dir is not None else None
+        self._archive_thread = None
+        if archive_dir is not None:
+            self._archive_thread = threading.Thread(
+                target=self._archive_worker, name="DAP Scope 溢出转存", daemon=True)
+            self._archive_thread.start()
+
+    @property
+    def maxlen(self) -> int | None:
+        return self._capacity
 
     def append(self, sample: Sample):
         self.append_batch((sample,))
+
+    def _physical(self, index: int) -> int:
+        cap = self._capacity
+        if cap is None:
+            return index
+        return (self._head + index) % cap
+
+    def _store_row_locked(self, position: int, overwrite: bool, sample: Sample):
+        values = sample.values
+        if overwrite:
+            self._sequences[position] = sample.sequence
+            self._times[position] = sample.time_us
+            self._read_us[position] = sample.read_us
+            self._missed_before[position] = sample.missed_before
+            for index in range(len(self._value_columns)):
+                value = values[index]
+                if value is None:
+                    self._value_columns[index][position] = self._empty_values[index]
+                    self._valid_columns[index][position] = 0
+                else:
+                    self._value_columns[index][position] = value
+                    self._valid_columns[index][position] = 1
+        else:
+            self._sequences.append(sample.sequence)
+            self._times.append(sample.time_us)
+            self._read_us.append(sample.read_us)
+            self._missed_before.append(sample.missed_before)
+            for index in range(len(self._value_columns)):
+                value = values[index]
+                if value is None:
+                    self._value_columns[index].append(self._empty_values[index])
+                    self._valid_columns[index].append(0)
+                else:
+                    self._value_columns[index].append(value)
+                    self._valid_columns[index].append(1)
+
+    def _sample_locked(self, logical_index: int) -> Sample:
+        position = self._physical(logical_index)
+        values = tuple(column[position] if valid[position] else None
+                       for column, valid in zip(self._value_columns, self._valid_columns))
+        return Sample(
+            self._sequences[position],
+            self._times[position],
+            self._read_us[position],
+            self._missed_before[position],
+            values,
+        )
+
+    def _iter_samples_locked(self, start: int, end: int):
+        for logical_index in range(start, end):
+            yield self._sample_locked(logical_index)
+
+    def _lower_bound_time_locked(self, value: float, lo: int = 0) -> int:
+        hi = self._length
+        times = self._times
+        capacity = self._capacity
+        head = self._head
+        while lo < hi:
+            mid = (lo + hi) // 2
+            position = mid if capacity is None else (head + mid) % capacity
+            if times[position] < value:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    def _upper_bound_time_locked(self, value: float, lo: int = 0) -> int:
+        hi = self._length
+        times = self._times
+        capacity = self._capacity
+        head = self._head
+        while lo < hi:
+            mid = (lo + hi) // 2
+            position = mid if capacity is None else (head + mid) % capacity
+            if times[position] <= value:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    def _lower_bound_sequence_locked(self, value: int) -> int:
+        lo, hi = 0, self._length
+        sequences = self._sequences
+        capacity = self._capacity
+        head = self._head
+        while lo < hi:
+            mid = (lo + hi) // 2
+            position = mid if capacity is None else (head + mid) % capacity
+            if sequences[position] < value:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    def _upper_bound_sequence_locked(self, value: int) -> int:
+        lo, hi = 0, self._length
+        sequences = self._sequences
+        capacity = self._capacity
+        head = self._head
+        while lo < hi:
+            mid = (lo + hi) // 2
+            position = mid if capacity is None else (head + mid) % capacity
+            if sequences[position] <= value:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
 
     def append_batch(self, samples: tuple[Sample, ...]):
         if not samples:
@@ -129,85 +263,206 @@ class Capture:
         with self._lock:
             if not self._count:
                 self._first_us = first_time
-            if self._archive_dir is not None and not self._archive_closed:
-                maxlen = self._rows.maxlen
-                if maxlen is not None and len(self._rows) + len(samples) > maxlen:
-                    overflow = len(self._rows) + len(samples) - maxlen
-                    evicted = []
-                    from_rows = min(overflow, len(self._rows))
-                    for _ in range(from_rows):
-                        evicted.append(self._rows.popleft())
-                    from_new = overflow - from_rows
-                    if from_new:
-                        evicted.extend(samples[:from_new])
-                        samples = samples[from_new:]
-                    self._archive_rows_locked(evicted)
-            self._rows.extend(samples)
+            capacity = self._capacity
+            with self._archive_lock:
+                archive_active = (self._archive_dir is not None
+                                  and not self._archive_closed
+                                  and not self._archive_closing)
+            evicted = [] if archive_active else None
+            for sample in samples:
+                if capacity == 0:
+                    if evicted is not None:
+                        evicted.append(sample)
+                elif capacity is not None and self._length == capacity:
+                    if evicted is not None:
+                        evicted.append(self._sample_locked(0))
+                    position = self._head
+                    self._store_row_locked(position, True, sample)
+                    self._head = (position + 1) % capacity
+                else:
+                    self._store_row_locked(len(self._times), False, sample)
+                    self._length += 1
+                if evicted is not None and len(evicted) >= 4096:
+                    self._archive_enqueue_rows_locked(evicted)
+                    evicted.clear()
+            if evicted:
+                self._archive_enqueue_rows_locked(evicted)
             self._count += count
             self._missed += missed
             self._read_errors += read_errors
 
-    def _archive_rows_locked(self, rows):
-        if not rows or self._archive_error or self._archive_closed:
+    def _archive_enqueue_rows_locked(self, rows):
+        # 仅入队，不持锁写盘；队列满时短暂等待后台线程消费。
+        if not rows or self._archive_queue is None:
             return
-        if self._archive_last_sequence is not None:
-            rows = [row for row in rows if row.sequence > self._archive_last_sequence]
-        if not rows:
+        queued = self._archive_queued_sequence
+        if queued is not None:
+            rows = [row for row in rows if row.sequence > queued]
+            if not rows:
+                return
+        self._archive_queued_sequence = rows[-1].sequence
+        self._archive_queue.put(("rows", rows))
+
+    def _archive_snapshot_locked(self, start):
+        if start >= self._length:
+            return None
+        end = self._length
+        cap = self._capacity
+        def slice_column(column):
+            if cap is None:
+                return column[start:end]
+            count = end - start
+            physical = (self._head + start) % cap
+            if physical + count <= cap:
+                return column[physical:physical + count]
+            return column[physical:] + column[:physical + count - cap]
+        return (slice_column(self._sequences),
+                slice_column(self._times),
+                [slice_column(column) for column in self._value_columns],
+                [slice_column(valid) for valid in self._valid_columns])
+
+    def _archive_worker(self):
+        last_sequence = None
+        while True:
+            item = self._archive_queue.get()
+            if item[0] == "rows":
+                try:
+                    last_sequence = self._archive_write_samples(item[1], last_sequence)
+                except Exception as exc:
+                    self._archive_record_error(exc)
+                    self._archive_publish_sequence(last_sequence)
+                continue
+            _, snapshot, final, done = item
+            try:
+                if snapshot is not None:
+                    last_sequence = self._archive_write_snapshot(snapshot, last_sequence)
+            except Exception as exc:
+                self._archive_record_error(exc)
+                self._archive_publish_sequence(last_sequence)
+            try:
+                self._archive_flush_file(final)
+            except Exception as exc:
+                self._archive_record_error(exc)
+            finally:
+                done.set()
+            if final:
+                return
+
+    def _archive_ensure_file(self):
+        if self._archive_file is not None:
             return
+        self._archive_dir.mkdir(parents=True, exist_ok=True)
+        now = datetime.now()
+        path = self._archive_dir / capture_filename(self.source, now)
+        index = 1
+        while path.exists():
+            path = self._archive_dir / capture_filename(self.source, now, index)
+            index += 1
+        output = open(path, "w", newline="", encoding="utf-8-sig")
         try:
-            if self._archive_file is None:
-                self._archive_dir.mkdir(parents=True, exist_ok=True)
-                now = datetime.now()
-                path = self._archive_dir / capture_filename(self.source, now)
-                index = 1
-                while path.exists():
-                    path = self._archive_dir / capture_filename(self.source, now, index)
-                    index += 1
-                output = open(path, "w", newline="", encoding="utf-8-sig")
-                writer = csv.writer(output)
-                writer.writerow(["sequence", "time_us", "source", *_csv_labels(self.channels)])
-                self._archive_file, self._archive_writer = output, writer
-                self._archive_path = path.resolve()
+            writer = csv.writer(output)
+            writer.writerow(["sequence", "time_us", "source", *_csv_labels(self.channels)])
+        except Exception:
+            output.close()
+            raise
+        self._archive_file, self._archive_writer = output, writer
+        with self._archive_lock:
+            self._archive_path = path.resolve()
+
+    def _archive_write_samples(self, rows, last_sequence):
+        if self._archive_error:
+            return last_sequence
+        try:
             for sample in rows:
+                if last_sequence is not None and sample.sequence <= last_sequence:
+                    continue
+                self._archive_ensure_file()
                 self._archive_writer.writerow(
                     [sample.sequence, sample.time_us, self.source, *sample.values])
-            self._archive_last_sequence = rows[-1].sequence
+                last_sequence = sample.sequence
         except OSError as exc:
-            self._archive_error = str(exc) or type(exc).__name__
+            self._archive_record_error(exc)
+        finally:
+            self._archive_publish_sequence(last_sequence)
+        return last_sequence
+
+    def _archive_write_snapshot(self, snapshot, last_sequence):
+        if self._archive_error:
+            return last_sequence
+        sequences, times, columns, valid_columns = snapshot
+        column_count = len(columns)
+        try:
+            for index in range(len(times)):
+                sequence = sequences[index]
+                if last_sequence is not None and sequence <= last_sequence:
+                    continue
+                self._archive_ensure_file()
+                values = [columns[column][index] if valid_columns[column][index] else None
+                          for column in range(column_count)]
+                self._archive_writer.writerow(
+                    [sequence, times[index], self.source, *values])
+                last_sequence = sequence
+        except OSError as exc:
+            self._archive_record_error(exc)
+        finally:
+            self._archive_publish_sequence(last_sequence)
+        return last_sequence
+
+    def _archive_publish_sequence(self, last_sequence):
+        if last_sequence is not None:
+            with self._archive_lock:
+                self._archive_last_sequence = last_sequence
+
+    def _archive_record_error(self, exc):
+        with self._archive_lock:
+            if not self._archive_error:
+                self._archive_error = str(exc) or type(exc).__name__
+
+    def _archive_flush_file(self, final):
+        output = self._archive_file
+        if output is not None:
+            try:
+                output.flush()
+            except Exception as exc:
+                self._archive_record_error(exc)
+        if final:
+            if output is not None:
+                try:
+                    output.close()
+                except Exception as exc:
+                    self._archive_record_error(exc)
+            self._archive_file = None
+            self._archive_writer = None
+            with self._archive_lock:
+                self._archive_closed = True
 
     def archive_flush(self, *, final=False):
-        # 暂停时把内存缓冲中尚未写入的行补齐并刷盘；停止时再关闭文件。
+        # 把队列中已有行及内存缓冲尚未转存的行补齐；停止时刷盘并关闭文件。
         if self._archive_dir is None:
             return
         with self._lock:
-            if self._archive_closed:
-                return
-            if self._archive_last_sequence is None:
-                pending = list(self._rows)
-            else:
-                pending = [row for row in self._rows
-                           if row.sequence > self._archive_last_sequence]
-            self._archive_rows_locked(pending)
-            if self._archive_file is not None:
-                try:
-                    self._archive_file.flush()
-                    if final:
-                        self._archive_file.close()
-                except OSError as exc:
-                    self._archive_error = str(exc) or type(exc).__name__
-            if final:
-                self._archive_file = None
-                self._archive_writer = None
-                self._archive_closed = True
+            with self._archive_lock:
+                if self._archive_closed or self._archive_closing:
+                    return
+                if final:
+                    self._archive_closing = True
+            queued = self._archive_queued_sequence
+            start = 0 if queued is None else self._upper_bound_sequence_locked(queued)
+            snapshot = self._archive_snapshot_locked(start)
+            if snapshot is not None and len(snapshot[0]):
+                self._archive_queued_sequence = int(snapshot[0][-1])
+            done = threading.Event()
+            self._archive_queue.put(("flush", snapshot, final, done))
+        done.wait()
 
     @property
     def archive_path(self):
-        with self._lock:
+        with self._archive_lock:
             return self._archive_path
 
     @property
     def archive_error(self):
-        with self._lock:
+        with self._archive_lock:
             return self._archive_error
 
     @property
@@ -216,29 +471,36 @@ class Capture:
 
     def bounds(self) -> tuple[int, int] | None:
         with self._lock:
-            if self._rows:
-                return self._rows[0].time_us, self._rows[-1].time_us
+            if self._length:
+                first = self._physical(0)
+                last = self._physical(self._length - 1)
+                return self._times[first], self._times[last]
         return None
 
     def window(self, start_us: float, end_us: float) -> list[Sample]:
-        # 从最新一端扫描，实时窗口无需遍历完整的环形缓冲区。
         with self._lock:
-            rows = []
-            for sample in reversed(self._rows):
-                if sample.time_us < start_us:
-                    break
-                if sample.time_us <= end_us:
-                    rows.append(sample)
-        rows.reverse()
-        return rows
+            if not self._length:
+                return []
+            left = self._lower_bound_time_locked(start_us)
+            right = self._upper_bound_time_locked(end_us, left)
+            if left >= right:
+                return []
+            return [self._sample_locked(index) for index in range(left, right)]
 
     def nearest(self, time_us: float, start_us: float, end_us: float) -> Sample | None:
         # 游标直接找缓冲区里的原始样本，避免依赖已抽稀的绘图数据。
         with self._lock:
-            index = bisect.bisect_left(self._rows, time_us, key=attrgetter("time_us"))
-            candidates = (self._rows[i] for i in range(max(0, index - 1), min(len(self._rows), index + 1)))
-            visible = (sample for sample in candidates if start_us <= sample.time_us <= end_us)
-            return min(visible, key=lambda sample: abs(sample.time_us - time_us), default=None)
+            if not self._length:
+                return None
+            index = self._lower_bound_time_locked(time_us)
+            candidates = []
+            for logical_index in (index - 1, index):
+                if 0 <= logical_index < self._length:
+                    position = self._physical(logical_index)
+                    instant = self._times[position]
+                    if start_us <= instant <= end_us:
+                        candidates.append(self._sample_locked(logical_index))
+            return min(candidates, key=lambda sample: abs(sample.time_us - time_us), default=None)
 
     def around(self, sequence: int | None, count: int) -> list[Sample]:
         return self.page(count, sequence=sequence)[3]
@@ -247,35 +509,167 @@ class Capture:
              sequence: int | None = None) -> tuple[int, int, int, list[Sample]]:
         # 滑块按实际写入行数计量，漏点序号不占行。绝对行号在环形缓冲覆盖时保持稳定。
         with self._lock:
-            length = len(self._rows)
+            length = self._length
             first = self._count - length
             if sequence is not None:
-                index = bisect.bisect_left(self._rows, sequence, key=attrgetter("sequence")) - count // 2
+                index = self._lower_bound_sequence_locked(sequence) - count // 2
             else:
                 index = length if start is None else start - first
             offset = max(0, min(length - count, index))
-            rows = [self._rows[i] for i in range(offset, min(length, offset + count))]
+            rows = [self._sample_locked(i) for i in range(offset, min(length, offset + count))]
             return first, first + offset, length, rows
 
     def snapshot(self) -> list[Sample]:
         with self._lock:
-            return list(self._rows)
+            return [self._sample_locked(index) for index in range(self._length)]
 
     def stats(self) -> Stats:
         with self._lock:
-            elapsed = self._rows[-1].time_us - self._first_us if self._rows else 0
+            if self._length:
+                elapsed = self._times[self._physical(self._length - 1)] - self._first_us
+            else:
+                elapsed = 0
             hz = (self._count - 1) * 1_000_000 / elapsed if elapsed else 0.0
             return Stats(self._count, self._missed, self._read_errors,
-                         self._count - len(self._rows), hz)
+                         self._count - self._length, hz)
 
     def export(self, path):
-        rows = self.snapshot()
+        # 在锁内复制列式数组，随后在锁外流式写出，避免阻塞采样接收。
+        with self._lock:
+            length = self._length
+            head = self._head
+            capacity = self._capacity
+            sequences = self._sequences[:]
+            times = self._times[:]
+            columns = [column[:] for column in self._value_columns]
+            valid_columns = [bytearray(valid) for valid in self._valid_columns]
         labels = _csv_labels(self.channels)
         with open(path, "w", newline="", encoding="utf-8-sig") as output:
             writer = csv.writer(output)
             writer.writerow(["sequence", "time_us", "source", *labels])
-            for sample in rows:
-                writer.writerow([sample.sequence, sample.time_us, self.source, *sample.values])
+            for logical_index in range(length):
+                position = (logical_index if capacity is None
+                            else (head + logical_index) % capacity)
+                values = [column[position] if valid[position] else None
+                          for column, valid in zip(columns, valid_columns)]
+                writer.writerow([sequences[position], times[position], self.source, *values])
+
+
+class ColumnarCapture:
+    """只读列式历史记录：按列保存数组，按需生成 Sample，降低大 CSV 内存占用。"""
+
+    def __init__(self, channels, source, *, sequences, times, read_us, missed_before,
+                 columns, valid, missed=0, read_errors=0):
+        self.channels = tuple(channels)
+        self.rate_hz = None
+        self.source = source
+        self._sequences = sequences
+        self._times = times
+        self._read_us = read_us
+        self._missed_before = missed_before
+        self._columns = tuple(columns)
+        self._valid = tuple(valid)
+        self._count = len(times)
+        self._missed = missed
+        self._read_errors = read_errors
+        elapsed = times[-1] - times[0] if self._count else 0
+        hz = (self._count - 1) * 1_000_000 / elapsed if elapsed else 0.0
+        self._stats = Stats(self._count, missed, read_errors, 0, hz)
+
+    def _publish_progress(self, missed: int, read_errors: int, source: str | None = None):
+        # 后台加载每完成一批行后发布当前已写入的行数，界面只读取已发布范围。
+        if source is not None:
+            self.source = source
+        count = len(self._times)
+        elapsed = self._times[-1] - self._times[0] if count else 0
+        hz = (count - 1) * 1_000_000 / elapsed if elapsed else 0.0
+        self._missed = missed
+        self._read_errors = read_errors
+        self._stats = Stats(count, missed, read_errors, 0, hz)
+        self._count = count
+
+    @property
+    def archive_enabled(self) -> bool:
+        return False
+
+    @property
+    def archive_path(self):
+        return None
+
+    @property
+    def archive_error(self) -> str:
+        return ""
+
+    def _row(self, index: int) -> Sample:
+        values = tuple(column[index] if valid[index] else None
+                       for column, valid in zip(self._columns, self._valid))
+        return Sample(
+            self._sequences[index],
+            self._times[index],
+            self._read_us[index] if self._read_us is not None else 0,
+            self._missed_before[index] if self._missed_before is not None else 0,
+            values,
+        )
+
+    def bounds(self) -> tuple[int, int] | None:
+        count = self._count
+        if not count:
+            return None
+        return self._times[0], self._times[count - 1]
+
+    def window(self, start_us: float, end_us: float) -> list[Sample]:
+        count = self._count
+        if not count:
+            return []
+        left = bisect.bisect_left(self._times, start_us, 0, count)
+        right = bisect.bisect_right(self._times, end_us, left, count)
+        if left >= right:
+            return []
+        return [self._row(index) for index in range(left, right)]
+
+    def nearest(self, time_us: float, start_us: float, end_us: float) -> Sample | None:
+        count = self._count
+        if not count:
+            return None
+        index = bisect.bisect_left(self._times, time_us, 0, count)
+        candidates = []
+        for position in (index - 1, index):
+            if 0 <= position < count:
+                instant = self._times[position]
+                if start_us <= instant <= end_us:
+                    candidates.append(self._row(position))
+        return min(candidates, key=lambda sample: abs(sample.time_us - time_us), default=None)
+
+    def around(self, sequence: int | None, count: int) -> list[Sample]:
+        return self.page(count, sequence=sequence)[3]
+
+    def page(self, count: int, *, start: int | None = None,
+             sequence: int | None = None) -> tuple[int, int, int, list[Sample]]:
+        length = self._count
+        first = 0
+        if sequence is not None:
+            index = bisect.bisect_left(self._sequences, sequence, 0, length) - count // 2
+        else:
+            index = length if start is None else start - first
+        offset = max(0, min(length - count, index))
+        end = min(length, offset + count)
+        return first, offset, length, [self._row(i) for i in range(offset, end)]
+
+    def snapshot(self) -> list[Sample]:
+        return [self._row(index) for index in range(self._count)]
+
+    def stats(self) -> Stats:
+        return self._stats
+
+    def export(self, path):
+        labels = _csv_labels(self.channels)
+        with open(path, "w", newline="", encoding="utf-8-sig") as output:
+            writer = csv.writer(output)
+            writer.writerow(["sequence", "time_us", "source", *labels])
+            for index in range(self._count):
+                values = [column[index] if valid[index] else None
+                          for column, valid in zip(self._columns, self._valid)]
+                writer.writerow([self._sequences[index], self._times[index], self.source, *values])
 
 
 _CSV_CHANNEL = re.compile(r"^(.*?)\s*\[([A-Za-z0-9_]+)\s*@\s*0x([0-9A-Fa-f]+)\]\s*$")
@@ -321,26 +715,36 @@ def _parse_cell(text: str, kind: str):
             return None
 
 
-def load_csv(path) -> Capture:
+def _file_has_quotes(path, cancel=None) -> bool:
+    with open(path, "rb") as source:
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise InterruptedError("已取消 CSV 加载。")
+            chunk = source.read(1 << 20)
+            if not chunk:
+                return False
+            if b'"' in chunk:
+                return True
+
+
+def load_csv(path, *, cancel=None, progress=None) -> ColumnarCapture:
     # 读取本程序导出的 CSV，也兼容含时间列与数值列的其他 CSV 文件。
+    if cancel is not None and cancel.is_set():
+        raise InterruptedError("已取消 CSV 加载。")
+    quoted = _file_has_quotes(path, cancel)
     with open(path, newline="", encoding="utf-8-sig") as source:
-        text = source.read()
-    if not text.strip():
-        raise ValueError("CSV 文件为空。")
-    if '"' in text:
-        reader = csv.reader(io.StringIO(text, newline=""))
-        try:
-            header = next(reader)
-        except StopIteration:
-            raise ValueError("CSV 文件为空。")
-        row_iter = enumerate(reader, start=2)
-    else:
-        # 程序导出的数值 CSV 不含引号，按行拆分可显著加快大文件加载。
-        lines = text.splitlines()
-        header = lines[0].split(",")
-        row_iter = ((line_number, line.split(","))
-                    for line_number, line in enumerate(lines[1:], start=2)
-                    if line.strip())
+        if quoted:
+            reader = csv.reader(source)
+            try:
+                header = next(reader)
+            except StopIteration:
+                raise ValueError("CSV 文件为空。")
+        else:
+            # 程序导出的数值 CSV 不含引号，逐行流式读取并直接写入列数组。
+            header_line = source.readline()
+            if not header_line.strip():
+                raise ValueError("CSV 文件为空。")
+            header = header_line.rstrip("\r\n").split(",")
     names = [name.strip() for name in header]
     lowered = [name.lower() for name in names]
     if "time_us" not in lowered:
@@ -360,12 +764,44 @@ def load_csv(path) -> Capture:
     read_index = indices["read_us"]
     missed_index = indices["missed_before"]
     source_index = indices["source"]
-    samples = []
+    sequences = array("q")
+    times = array("q")
+    read_column = array("q") if read_index is not None else None
+    missed_column = array("q") if missed_index is not None else None
+    value_columns = [array("d") if channel.kind == "f32" else array("q")
+                     for channel in channels]
+    valid_columns = [bytearray() for _ in channels]
+    empty_values = [0.0 if channel.kind == "f32" else 0 for channel in channels]
+    missed_total = 0
+    read_errors = 0
     export_source = None
     sequence_fallback = 0
     last_sequence = 0
+    capture = ColumnarCapture(
+        channels, str(path),
+        sequences=sequences, times=times,
+        read_us=read_column, missed_before=missed_column,
+        columns=value_columns, valid=valid_columns)
 
-    for line_number, row in row_iter:
+    if quoted:
+        def iter_rows():
+            with open(path, newline="", encoding="utf-8-sig") as source:
+                reader = csv.reader(source)
+                next(reader, None)
+                for index, row in enumerate(reader, start=2):
+                    yield index, row
+    else:
+        def iter_rows():
+            with open(path, newline="", encoding="utf-8-sig") as source:
+                source.readline()
+                for index, line in enumerate(source, start=2):
+                    if line.strip():
+                        yield index, line.rstrip("\r\n").split(",")
+
+    for line_number, row in iter_rows():
+        # 每 2048 行检查一次取消事件，切换文件时可及时停止旧的大文件解析。
+        if cancel is not None and not (line_number & 0x7FF) and cancel.is_set():
+            raise InterruptedError("已取消 CSV 加载。")
         if not row or all(not value.strip() for value in row):
             continue
         row_len = len(row)
@@ -385,6 +821,8 @@ def load_csv(path) -> Capture:
         if sequence <= last_sequence:
             sequence = last_sequence + 1
         last_sequence = sequence
+        sequences.append(sequence)
+        times.append(time_us)
         if read_index is None:
             read_us = 0
         else:
@@ -393,6 +831,7 @@ def load_csv(path) -> Capture:
                 read_us = int(read_text) if read_text else 0
             except ValueError:
                 read_us = 0
+            read_column.append(read_us)
         if missed_index is None:
             missed_before = 0
         else:
@@ -401,6 +840,8 @@ def load_csv(path) -> Capture:
                 missed_before = int(missed_text) if missed_text else 0
             except ValueError:
                 missed_before = 0
+            missed_column.append(missed_before)
+        missed_total += missed_before
         if export_source is None and source_index is not None:
             source_text = row[source_index].strip() if source_index < row_len else ""
             export_source = source_text or None
@@ -414,11 +855,22 @@ def load_csv(path) -> Capture:
             values = tuple(
                 _parse_cell(row[index] if index < row_len else "", channel.kind)
                 for index, channel in zip(channel_indices, channels))
-        samples.append(Sample(sequence, time_us, read_us, missed_before, values))
-    if not samples:
+        for column, valid, empty, value in zip(value_columns, valid_columns,
+                                               empty_values, values):
+            if value is None:
+                column.append(empty)
+                valid.append(0)
+                read_errors += 1
+            else:
+                column.append(value)
+                valid.append(1)
+        if progress is not None and not (len(times) & 0x3FFF):
+            # 每 16384 行发布一次已写入的数据，界面可先显示当前可见区间。
+            capture._publish_progress(missed_total, read_errors, export_source or str(path))
+            progress(capture)
+    if not times:
         raise ValueError("CSV 中没有样本行。")
-    capture = Capture(channels, None, export_source or str(path), maxlen=None)
-    capture.append_batch(tuple(samples))
+    capture._publish_progress(missed_total, read_errors, export_source or str(path))
     return capture
 
 

@@ -1,7 +1,8 @@
+import bisect
 import math
 from collections import deque
 
-from .acquisition import Capture, Sample, Value
+from .acquisition import Capture, ColumnarCapture, Sample, Value
 
 
 Point = tuple[int, int | float]
@@ -39,13 +40,64 @@ def _summarize(rows: list[Sample], channel_count: int) -> list[list[Point | None
     return channels
 
 
+def _summarize_columnar(capture: ColumnarCapture, left: int, right: int,
+                        channel_count: int) -> list[list[Point | None]]:
+    # 与 _summarize 相同规则，直接读取列数组，不为每个样本创建 Sample 对象。
+    times = capture._times
+    channels = []
+    for channel_index in range(channel_count):
+        column = capture._columns[channel_index]
+        valid = capture._valid[channel_index]
+        result: list[Point | None] = []
+        points: list[Point] = []
+        for index in range(left, right):
+            if valid[index]:
+                value = column[index]
+                if math.isfinite(value):
+                    points.append((times[index], value))
+                    continue
+            if points:
+                _append_extremes(result, points)
+                points.clear()
+            if not result or result[-1] is not None:
+                result.append(None)
+        if points:
+            _append_extremes(result, points)
+        channels.append(result)
+    return channels
+
+
 class _Column:
-    def __init__(self, index: int):
+    def __init__(self, index: int, capture: ColumnarCapture | None = None):
         self.index = index
         self.rows: list[Sample] = []
         self.summary = None
+        self._capture = capture
+        self._start = 0
+        self._end = 0
+
+    def add_index(self, index: int):
+        if self._end == self._start:
+            self._start = index
+        self._end = index + 1
+        self.summary = None
+
+    def first_time(self):
+        if self._capture is not None:
+            return self._capture._times[self._start]
+        return self.rows[0].time_us
 
     def points(self, start_us: float, end_us: float, channel_count: int):
+        if self._capture is not None:
+            capture = self._capture
+            times = capture._times
+            if start_us > times[self._start] or end_us < times[self._end - 1]:
+                left = bisect.bisect_left(times, start_us, self._start, self._end)
+                right = bisect.bisect_right(times, end_us, left, self._end)
+                return _summarize_columnar(capture, left, right, channel_count)
+            if self.summary is None:
+                self.summary = _summarize_columnar(capture, self._start, self._end, channel_count)
+            return self.summary
         if start_us > self.rows[0].time_us or end_us < self.rows[-1].time_us:
             # 视窗两端按原始时间裁剪，避免屏外极值进入自动量程。
             rows = [row for row in self.rows if start_us <= row.time_us <= end_us]
@@ -57,14 +109,14 @@ class _Column:
 
 class Waveform:
     def __init__(self):
-        self._capture: Capture | None = None
+        self._capture: Capture | ColumnarCapture | None = None
         self._column_us = 0
         self._columns: deque[_Column] = deque()
         self._start_us: int | None = None
         self._through_us: float | None = None
         self._last_sequence = 0
 
-    def curves(self, capture: Capture, start_us: float, end_us: float,
+    def curves(self, capture: Capture | ColumnarCapture, start_us: float, end_us: float,
                column_us: int) -> tuple[list[list[list[Point]]], float, float]:
         first_column = math.floor(start_us / column_us)
         first_us = first_column * column_us
@@ -81,16 +133,32 @@ class Waveform:
         while self._columns and self._columns[0].index < first_column:
             self._columns.popleft()
         if end_us >= self._through_us:
-            for row in capture.window(self._through_us, end_us):
-                if row.sequence <= self._last_sequence:
-                    continue
-                index = row.time_us // column_us
-                if not self._columns or self._columns[-1].index != index:
-                    self._columns.append(_Column(index))
-                column = self._columns[-1]
-                column.rows.append(row)
-                column.summary = None
-                self._last_sequence = row.sequence
+            if isinstance(capture, ColumnarCapture):
+                times = capture._times
+                sequences = capture._sequences
+                count = capture._count
+                left = max(bisect.bisect_right(sequences, self._last_sequence, 0, count),
+                           bisect.bisect_left(times, first_us, 0, count))
+                right = bisect.bisect_right(times, end_us, left, count)
+                for position in range(left, right):
+                    time_us = times[position]
+                    index = time_us // column_us
+                    if not self._columns or self._columns[-1].index != index:
+                        self._columns.append(_Column(index, capture))
+                    column = self._columns[-1]
+                    column.add_index(position)
+                    self._last_sequence = sequences[position]
+            else:
+                for row in capture.window(self._through_us, end_us):
+                    if row.sequence <= self._last_sequence:
+                        continue
+                    index = row.time_us // column_us
+                    if not self._columns or self._columns[-1].index != index:
+                        self._columns.append(_Column(index))
+                    column = self._columns[-1]
+                    column.rows.append(row)
+                    column.summary = None
+                    self._last_sequence = row.sequence
             self._through_us = end_us
 
         count = len(capture.channels)
@@ -98,7 +166,7 @@ class Waveform:
         segments: list[list[Point]] = [[] for _ in range(count)]
         low, high = math.inf, -math.inf
         for column in self._columns:
-            if column.rows[0].time_us > end_us:
+            if column.first_time() > end_us:
                 break
             for index, points in enumerate(column.points(start_us, end_us, count)):
                 segment = segments[index]

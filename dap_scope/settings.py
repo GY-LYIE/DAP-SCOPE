@@ -33,6 +33,8 @@ BUFFER_ROW_OPTIONS = (50_000, 100_000, 200_000, 500_000, 1_000_000)
 DEFAULT_BUFFER_ROWS = BUFFER_ROWS
 DEFAULT_SWD_CLOCK_MHZ = "10"
 SWD_CLOCK_MIN_MHZ, SWD_CLOCK_MAX_MHZ = 0.05, 20.0
+DEFAULT_HISTORY_TIMEBASE_US = 50_000
+_UNSET = object()
 
 
 def _format_swd_clock(value) -> str | None:
@@ -157,6 +159,37 @@ def load_archive_overflow(path: Path) -> bool:
     return value if isinstance(value, bool) else False
 
 
+def load_history_last_file(path: Path) -> Path | None:
+    # 记住上次在曲线重绘页打开的历史 CSV；缺失或无效时不自动打开。
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    value = raw.get("history_last_file")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return Path(value).expanduser()
+    except (OSError, ValueError):
+        return None
+
+
+def load_history_timebase(path: Path) -> int:
+    # 记住曲线重绘页上次使用的每格时间；无效值回退到默认 50 ms/Div。
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return DEFAULT_HISTORY_TIMEBASE_US
+    if not isinstance(raw, dict):
+        return DEFAULT_HISTORY_TIMEBASE_US
+    value = raw.get("history_timebase_us")
+    if type(value) is int and value > 0:
+        return value
+    return DEFAULT_HISTORY_TIMEBASE_US
+
+
 def load_swd_clock(path: Path) -> str:
     # 记住上次实际选择的 SWD 时钟；旧配置或无效值回退到默认 10 MHz。
     try:
@@ -216,8 +249,16 @@ def save_settings(path: Path, channels: list[Channel], firmware: Path | None,
                   rtt: RTTSettings | None = None, firmware_stamp: FirmwareStamp | None = None,
                   theme: str | None = None, skip_delete_confirm: bool | None = None,
                   buffer_rows: int | None = None, swd_clock_mhz: str | None = None,
-                  archive_overflow: bool | None = None):
+                  archive_overflow: bool | None = None, *,
+                  history_last_file=_UNSET, history_timebase_us=_UNSET):
     # 同目录临时文件写完后再替换，写入失败时保留上一次完整的配置。
+    previous = None
+    if history_last_file is _UNSET or history_timebase_us is _UNSET:
+        # 其他设置保存时未显式提供历史页字段，保留已保存的值。
+        try:
+            previous = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            previous = None
     pending = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
     pending_path = Path(pending.name)
     try:
@@ -244,6 +285,19 @@ def save_settings(path: Path, channels: list[Channel], firmware: Path | None,
                 data["swd_clock_mhz"] = clock
             if archive_overflow is not None:
                 data["archive_overflow"] = bool(archive_overflow)
+            if history_last_file is _UNSET:
+                if isinstance(previous, dict) and isinstance(previous.get("history_last_file"), str):
+                    saved_file = previous["history_last_file"].strip()
+                    if saved_file:
+                        data["history_last_file"] = saved_file
+            else:
+                data["history_last_file"] = str(history_last_file) if history_last_file else None
+            if history_timebase_us is _UNSET:
+                saved_timebase = previous.get("history_timebase_us") if isinstance(previous, dict) else None
+                if type(saved_timebase) is int and saved_timebase > 0:
+                    data["history_timebase_us"] = saved_timebase
+            elif type(history_timebase_us) is int and history_timebase_us > 0:
+                data["history_timebase_us"] = history_timebase_us
             json.dump(data, pending, ensure_ascii=False, indent=2)
             pending.write("\n")
         pending_path.replace(path)
