@@ -1,7 +1,7 @@
 import hashlib
 from dataclasses import dataclass
 
-from .acquisition import FORMATS, Channel
+from .acquisition import FORMATS, MAX_CHANNELS, Channel, RTTField
 
 
 @dataclass(frozen=True)
@@ -31,6 +31,22 @@ class RelinkResult:
     channels: tuple[Channel, ...]
     changed: tuple[str, ...]
     invalid: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class FrameStructure:
+    """固件中可直接作为 RTT 定长帧的标量结构体。"""
+
+    name: str
+    size: int
+    fields: tuple[RTTField, ...]
+
+
+@dataclass(frozen=True)
+class FrameStructureScan:
+    structures: tuple[FrameStructure, ...] = ()
+    # 仅记录成员都为受支持标量、但因对齐填充等原因被跳过的具名结构体。
+    rejected: tuple[tuple[str, str], ...] = ()
 
 
 def firmware_stamp(path) -> FirmwareStamp | None:
@@ -261,6 +277,120 @@ def find_symbol_address(path, names=("_SEGGER_RTT", "SEGGER_RTT")) -> int | None
                     if address:
                         return address
     return None
+
+
+def _structure_fields(die, parser):
+    # 返回 (字段列表, 跳过原因)；不适合作为 RTT 帧的结构返回 (None, "")。
+    size = _attribute(die, "DW_AT_byte_size")
+    if not isinstance(size, int) or size <= 0:
+        return None, ""
+    members = [child for child in die.iter_children()
+               if child.tag == "DW_TAG_member"
+               and not _attribute(child, "DW_AT_declaration")
+               and not _attribute(child, "DW_AT_external")]
+    if not members or len(members) > MAX_CHANNELS:
+        return None, ""
+    fields = []
+    names = set()
+    expected = 0
+    for member in members:
+        if "DW_AT_type" not in member.attributes:
+            return None, ""
+        try:
+            type_die = _base_type(member.get_DIE_from_attribute("DW_AT_type"))
+        except (KeyError, ValueError):
+            return None, ""
+        kind = _scalar_kind(type_die) if type_die is not None else None
+        offset = _member_offset(member, parser)
+        if kind is None or offset is None:
+            return None, ""
+        name = _name(member)
+        if not name or name in names:
+            return None, "字段名称缺失或重复"
+        if offset != expected:
+            return None, "成员之间存在对齐填充（建议使用 #pragma pack(1)）"
+        try:
+            field = RTTField(name, kind)
+        except ValueError:
+            return None, ""
+        names.add(name)
+        fields.append(field)
+        expected += FORMATS[kind].size
+    if expected != size:
+        return None, f"结构体末尾存在对齐填充（sizeof={size} 字节，字段合计 {expected} 字节）"
+    return tuple(fields), ""
+
+
+def load_frame_structures(path) -> FrameStructureScan:
+    """解析 ELF/AXF 的 DWARF 结构体，返回无填充、全标量成员的帧结构体候选。"""
+    try:
+        from elftools.elf.elffile import ELFFile
+    except ImportError as exc:
+        raise RuntimeError("匹配固件结构体需要安装 requirements.txt 中的 pyelftools。") from exc
+    try:
+        from elftools.common.exceptions import DWARFError, ELFError
+        from elftools.dwarf.dwarf_expr import DWARFExprParser
+    except ImportError as exc:
+        raise RuntimeError("匹配固件结构体需要安装 requirements.txt 中的 pyelftools。") from exc
+
+    with open(path, "rb") as stream:
+        try:
+            elf = ELFFile(stream)
+        except ELFError as exc:
+            raise ValueError("请选择已链接的 32 位小端 Arm ELF / AXF 固件。") from exc
+        if not (elf.elfclass == 32 and elf.little_endian
+                and elf.header["e_machine"] == "EM_ARM"
+                and elf.header["e_type"] == "ET_EXEC"):
+            raise ValueError("请选择已链接的 32 位小端 Arm ELF / AXF 固件。")
+        try:
+            if not elf.has_dwarf_info(strict=True):
+                return FrameStructureScan()
+            dwarf = elf.get_dwarf_info()
+        except (DWARFError, ELFError):
+            return FrameStructureScan()
+        found = {}
+        rejected = {}
+        for cu in dwarf.iter_CUs():
+            try:
+                parser = DWARFExprParser(cu.structs)
+                # 匿名帧结构体（typedef struct { ... } SampleFrame）的名称来自 typedef。
+                aliases = {}
+                for die in cu.iter_DIEs():
+                    if die.tag != "DW_TAG_typedef" or "DW_AT_type" not in die.attributes:
+                        continue
+                    alias = _name(die)
+                    if not alias:
+                        continue
+                    try:
+                        target = _base_type(die.get_DIE_from_attribute("DW_AT_type"))
+                    except (KeyError, ValueError):
+                        continue
+                    if target is not None and target.tag in ("DW_TAG_structure_type", "DW_TAG_class_type"):
+                        aliases.setdefault(target.offset, []).append(alias)
+                for die in cu.iter_DIEs():
+                    if die.tag not in ("DW_TAG_structure_type", "DW_TAG_class_type"):
+                        continue
+                    if _attribute(die, "DW_AT_declaration"):
+                        continue
+                    alias_names = sorted(aliases.get(die.offset, ()))
+                    name = alias_names[0] if alias_names else _name(die)
+                    if not name:
+                        continue
+                    fields, reason = _structure_fields(die, parser)
+                    if fields is None:
+                        if reason:
+                            rejected.setdefault(name, reason)
+                        continue
+                    size = _attribute(die, "DW_AT_byte_size")
+                    found[name, fields] = FrameStructure(name, size, fields)
+                    rejected.pop(name, None)
+            except (DWARFError, ELFError, KeyError, ValueError):
+                # 跳过无法解释的单个编译单元，其余候选仍可匹配。
+                continue
+    structures = tuple(sorted(found.values(),
+                              key=lambda item: (item.name.lower(), item.size,
+                                                tuple((field.name, field.kind) for field in item.fields))))
+    return FrameStructureScan(structures, tuple(sorted(rejected.items())))
 
 
 def load_symbols(path) -> list[Symbol]:

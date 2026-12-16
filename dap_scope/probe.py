@@ -329,8 +329,15 @@ def open_sampler(probe_info: ProbeInfo, clock_hz: int, channels: tuple[Channel, 
     with probe_session(probe_info, clock_hz) as session:
         session.open()
         if rtt is not None:
-            # RTT 通过同一 SWD 内存访问路径读取，CMSIS-DAP（DAP-Link）和 J-Link 都适用。
-            reader = RTTReader(RTTStream(session.target, rtt.address, rtt.channel), channels)
+            # J-Link 优先走 DLL 批量内存接口；无法启用时退回 pyOCD 的 SWD 内存访问路径。
+            target = session.target
+            if probe_info.backend == "jlink":
+                from .jlink import make_rtt_memory
+
+                bulk = make_rtt_memory(session)
+                if bulk is not None:
+                    target = bulk
+            reader = RTTReader(RTTStream(target, rtt.address, rtt.channel), channels)
             yield reader.run
             return
         if probe_info.backend == "jlink" and session.probe is not None:
@@ -360,6 +367,23 @@ def _probe_type(backend: str):
     from .jlink import NativeJLinkProbe
 
     return NativeJLinkProbe
+
+
+# CMSIS-DAP 协议没有档位查询接口，界面提供常用档位供选择。
+CMSIS_DAP_SWD_SPEEDS_MHZ = (1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20)
+
+
+def probe_clock_options(probe: ProbeInfo, min_hz: int, max_hz: int) -> tuple[int, ...] | None:
+    """返回探针的 SWD 时钟档位（Hz，从高到低）。"""
+    if probe.backend == "jlink":
+        from .jlink import available_swd_speeds
+
+        return available_swd_speeds(probe.uid, min_hz, max_hz)
+    if probe.backend == "cmsis-dap":
+        speeds = tuple(mhz * 1_000_000 for mhz in reversed(CMSIS_DAP_SWD_SPEEDS_MHZ)
+                       if min_hz <= mhz * 1_000_000 <= max_hz)
+        return speeds or None
+    return None
 
 
 def list_probes() -> tuple[list[ProbeInfo], list[str]]:

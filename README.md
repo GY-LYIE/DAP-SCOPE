@@ -1,6 +1,6 @@
 # DAP Scope
 
-Updated 2026-12-15
+Updated 2026-12-16
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -21,12 +21,13 @@ The UI is built with Tkinter, defaults to a light-blue-and-white palette, and ca
 
 - Sample up to **10 variables** at a fixed rate of **1–5000 Hz** (default 1000 Hz) or **Maximum Rate**, with types `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `f32`.
 - CMSIS-DAP (DAP-Link) and native J-Link probes; J-Link prefers probe-side High-Speed Sampling (HSS) and falls back to host-polled reads when unavailable.
-- SEGGER RTT reading and variable import from a matching ELF/AXF file.
-- Configurable SWD clock request from **0.05 MHz to 20 MHz** (default 10 MHz).
+- SEGGER RTT reading (J-Link uses the DLL bulk-memory path) with a separate RTT frame-field list (name, type, order) configured independently from variable-sampling channels; **Match Fields** can derive it automatically from a packed scalar struct in the firmware ELF/AXF. Variable import from a matching ELF/AXF file is also supported.
+- Configurable SWD clock request from **0.05 MHz to 20 MHz** (default 10 MHz); the selected step is saved and restored on the next launch. J-Link probes expose actual speed steps (1 MHz and above, or lower only if the probe's maximum is below 1 MHz) as a read-only dropdown, while CMSIS-DAP shows common 1–20 MHz steps.
 - Shared timeline with zoom/pan, follow-latest, independent time/value axis fitting, and two-way table navigation.
-- Device Details shows probe, target, CPU, and measured sampling performance; Curve Redraw browses, imports, and deletes history CSVs.
+- Device Details shows probe, target, CPU, and measured sampling performance; Curve Redraw lists history CSVs by creation time, loads them in the background without blocking the UI, and supports rename, Ctrl-click multi-selection with batch delete, and CSV import.
 - Pause/resume sampling; paused time is excluded from the timeline and does not count as missed samples.
-- CSV saving (UTF-8 with BOM); channels, firmware, RTT, and theme settings persist in `.dap-scope.json`.
+- The live sample ring buffer keeps 200k rows by default and can be set to 50k–1000k rows under **Settings → Sample Buffer**; once full, the oldest rows are dropped while sampling continues. With **Overflow Archive** checked in the sample panel header, evicted rows are written to a CSV in `captures/` instead, and unwritten rows are flushed on pause or stop.
+- CSV saving (UTF-8 with BOM); variable channels, RTT frame fields, firmware, and theme settings persist separately in `.dap-scope.json` (legacy shared channels migrate into RTT frame fields).
 
 ## Requirements
 
@@ -49,9 +50,9 @@ python -m venv .venv
 
 1. **Connect and select a probe.** Wire SWD and click **Scan**; a single probe is selected automatically, or choose one from the list.
 2. **Add variables.** Click **Add Variables**, choose the matching ELF/AXF file, and pick up to 10 variables.
-3. **Configure sampling.** In Sampling Settings choose variable sampling or **RTT Read**, set the rate and SWD clock or RTT parameters, then click **Start**. While active, the left button is **Stop** and the right button toggles **Pause**/**Continue**.
-4. **Inspect and save.** Hover or click waveforms to use the cursor and click table rows to sync; **Save** writes a timestamped CSV to `captures/`, or use **Save As**.
-5. **Redraw history.** Open the **Curve Redraw** tab, select or **Import CSV** from the History Data list, and use **Delete** to remove a history file.
+3. **Configure sampling.** In Sampling Settings choose variable sampling or **RTT Read**, set the rate and SWD clock or RTT parameters, then click **Start**. In RTT mode the left **RTT Frame Fields** list is configured independently (**Match Fields** derives it from a packed firmware struct, **Add Field** adds manually, and **Edit** moves up/down or removes fields; **Select Firmware** is only needed for automatic `_SEGGER_RTT` lookup). While active, the left button is **Stop** and the right button toggles **Pause**/**Continue**.
+4. **Inspect and save.** Hover or click waveforms to use the cursor and click table rows to sync; **Save** writes to `captures/` using the default name `SWD-<time>.csv` or `RTT-<time>.csv` depending on the sampling source, or use **Save As**.
+5. **Redraw history.** Open the **Curve Redraw** tab; the History Data list is sorted by creation time. Click an item to load it in the background (the metrics row shows a loading status while the UI stays responsive), Ctrl-click to select multiple files for batch **Delete**, or double-click an item to rename it. **Import CSV** loads external files.
 
 ## Documentation
 

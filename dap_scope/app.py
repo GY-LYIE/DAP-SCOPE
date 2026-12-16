@@ -1,4 +1,3 @@
-import csv
 import ctypes
 import os
 import queue
@@ -11,15 +10,18 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, font as tk_font, messagebox, ttk
 
-from .acquisition import FORMATS, MAX_CHANNELS, Capture, Channel, load_csv
+from .acquisition import (FORMATS, MAX_CHANNELS, Capture, Channel, RTTField, capture_filename,
+                          load_csv)
 from .device_details import DeviceDetails, read_device_details
-from .firmware import find_symbol_address, firmware_stamp, load_symbols, relink_channels
-from .probe import ProbeInfo, list_probes
+from .firmware import (find_symbol_address, firmware_stamp, load_frame_structures, load_symbols,
+                       relink_channels)
+from .probe import ProbeInfo, list_probes, probe_clock_options
 from .rtt import RTTConfig
 from .sampling_process import SamplingProcess
-from .settings import (CAPTURE_DIR, CHANNEL_SETTINGS, RTTSettings, load_firmware_stamp,
-                       load_rtt_settings, load_settings, load_skip_delete_confirm, load_theme,
-                       save_settings)
+from .settings import (BUFFER_ROW_OPTIONS, CAPTURE_DIR, CHANNEL_SETTINGS, DEFAULT_BUFFER_ROWS,
+                       RTTSettings, load_archive_overflow, load_buffer_rows,
+                       load_firmware_stamp, load_rtt_settings, load_settings,
+                       load_skip_delete_confirm, load_swd_clock, load_theme, save_settings)
 from .theme import FONT, THEME_ROLES, THEMES, Theme, get_theme
 from .timeline import COLORS, TIMEBASE_US, Timeline, display_value, short_time, timebase_label
 from .widgets import (PARENT_BG, RoundedButton, RoundedPanel, checkbox_images, theme_widget,
@@ -33,6 +35,10 @@ SWD_CLOCK_RANGE_TEXT = f"{SWD_CLOCK_MIN_MHZ:g}–{SWD_CLOCK_MAX_MHZ:g} MHz"
 MAX_RATE_OPTION = "最大速率"
 RTT_MODE = "RTT 读取"
 SAMPLE_ROWS = 6  # 表格始终只创建可见行，纵向滑块映射到完整缓冲。
+
+
+def _clock_option_text(clock_hz: int) -> str:
+    return f"{clock_hz / 1_000_000:g}"
 HISTORY_TIMEBASE_US = 50_000  # 曲线重绘页打开文件时的默认每格时间（50 ms/Div）。
 CHART_HELP = "Ctrl+滚轮 缩放时间  ·  Shift+滚轮 缩放数值  ·  拖动平移"
 CHART_SHORT_HELP = "Ctrl+滚轮 横轴 · Shift+滚轮 纵轴"
@@ -60,6 +66,8 @@ class App:
         self.theme_key = load_theme(settings_path)
         self.theme = get_theme(self.theme_key)
         self.skip_delete_confirm = load_skip_delete_confirm(settings_path)
+        self.buffer_rows = load_buffer_rows(settings_path)
+        self.archive_overflow = load_archive_overflow(settings_path)
         root.dap_theme = self.theme
         root.configure(bg=self.theme.page)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -69,7 +77,7 @@ class App:
         self.probe_choice = tk.StringVar()
         # 输入栏直接使用 MHz，默认选用 WCH-Link 已实测的 10 MHz。
         self.rate = tk.StringVar(value="1000")
-        self.clock = tk.StringVar(value="10")
+        self.clock = tk.StringVar(value=load_swd_clock(settings_path))
         self.status = tk.StringVar(value="就绪")
         self.detail = tk.StringVar()
         self.settings_path = settings_path
@@ -81,6 +89,11 @@ class App:
             self.channels, self.firmware_path = [], None
             self.settings_error = str(exc)
         rtt_settings = load_rtt_settings(self.settings_path)
+        if rtt_settings.fields is None:
+            # 旧配置的 RTT 帧格式与变量通道共用 channels，升级后复制为独立帧字段。
+            self.rtt_fields = [RTTField(channel.name, channel.kind) for channel in self.channels]
+        else:
+            self.rtt_fields = list(rtt_settings.fields)
         self.mode = tk.StringVar(value=RTT_MODE if rtt_settings.enabled else "变量采样")
         self.rtt_address = tk.StringVar(
             value=f"0x{rtt_settings.address:08X}" if rtt_settings.address is not None else "")
@@ -90,6 +103,8 @@ class App:
         self._firmware_notice = ""
         self._firmware_warning = ""
         self.probes: list[ProbeInfo] = []  # 同一列表保留各探针的后端与序列号。
+        self._clock_options: dict[tuple[str, str], tuple[int, ...] | None] = {}
+        self._clock_notice = ""
         self.capture: Capture | None = None
         self._capture_path: Path | None = None
         self.sampling: SamplingProcess | None = None
@@ -116,12 +131,15 @@ class App:
         self._rendered_cursor = None
         self._shown_channels = None
         self._hidden_channels: set[str] = set()
+        self._rtt_hidden_channels: set[str] = set()
         self._channel_vars = []
         self._history_hidden: set[int] = set()
         self._history_var_vars = []
         # CSV 回放页独立保存当前文件、文件列表与样本表状态。
         self.history_capture: Capture | None = None
         self._history_loaded_path: Path | None = None
+        self._history_loading_path: Path | None = None
+        self._history_load_token = 0
         self._history_files: list[Path] = []
         self._extra_csvs: list[Path] = []
         self._history_table_rows = {}
@@ -343,8 +361,13 @@ class App:
                                        width=8, font=(FONT, 10))
         self.rate_combo.grid(row=0, column=1, sticky="ew", pady=(0, 4))
         label(self.variable_fields, "SWD 时钟 (MHz)", 9, "muted").grid(row=1, column=0, sticky="w", padx=(0, 6))
-        self.clock_entry = ttk.Entry(self.variable_fields, textvariable=self.clock, width=8, font=(FONT, 10))
+        self.clock_entry = ttk.Combobox(self.variable_fields, textvariable=self.clock, values=(),
+                                        width=8, font=(FONT, 10))
         self.clock_entry.grid(row=1, column=1, sticky="ew")
+        for widget in (self.clock_entry,):
+            widget.bind("<<ComboboxSelected>>", self._clock_changed)
+            widget.bind("<FocusOut>", self._clock_changed)
+            widget.bind("<Return>", self._clock_changed)
         self.rtt_frame = themed_frame(content, theme, "card")
         self.rtt_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 6))
         rtt_address_row = themed_frame(self.rtt_frame, theme, "card")
@@ -359,8 +382,12 @@ class App:
                                             width=3, font=(FONT, 10))
         self.rtt_channel_spin.pack(side="left")
         label(rtt_channel_row, "SWD MHz", 9, "muted").pack(side="left", padx=(8, 5))
-        self.rtt_clock_entry = ttk.Entry(rtt_channel_row, textvariable=self.clock, width=4, font=(FONT, 10))
+        self.rtt_clock_entry = ttk.Combobox(rtt_channel_row, textvariable=self.clock, values=(),
+                                            width=5, font=(FONT, 10))
         self.rtt_clock_entry.pack(side="left", fill="x", expand=True)
+        self.rtt_clock_entry.bind("<<ComboboxSelected>>", self._clock_changed)
+        self.rtt_clock_entry.bind("<FocusOut>", self._clock_changed)
+        self.rtt_clock_entry.bind("<Return>", self._clock_changed)
         self.rtt_frame.grid_remove()
         self.start_button = RoundedButton(content, text="开始", style="Primary.TButton", theme=theme,
                                           takefocus=0, command=self._toggle_sampling)
@@ -379,7 +406,8 @@ class App:
         content.pack(fill="both", expand=True, padx=12, pady=11)
         top = themed_frame(content, theme, "card")
         top.pack(fill="x", pady=(0, 8))
-        label(top, "通道", 12, bold=True).pack(side="left")
+        self.channel_title = label(top, "通道", 12, bold=True)
+        self.channel_title.pack(side="left")
         self.channel_count = label(top, color="muted", size=9)
         self.channel_count.pack(side="left", padx=(6, 0))
         self.channel_select_button = RoundedButton(top, text="全选", width=7, style="TButton", theme=theme,
@@ -388,15 +416,34 @@ class App:
         self.channel_select_button.pack(side="right")
         actions = themed_frame(content, theme, "card")
         actions.pack(side="bottom", fill="x", pady=(7, 0))
-        # 常用的添加操作复用上次固件，更换固件有单独入口。
-        actions.columnconfigure(0, weight=1, uniform="channel_actions")
-        actions.columnconfigure(1, weight=1, uniform="channel_actions")
-        self.firmware_button = RoundedButton(actions, text="添加变量", theme=theme, takefocus=0,
+        actions.columnconfigure(0, weight=1)
+        actions.rowconfigure(0, weight=1)
+        # 变量采样与 RTT 帧字段使用各自的操作区，互不共用通道配置。
+        self.variable_actions = themed_frame(actions, theme, "card")
+        self.variable_actions.grid(row=0, column=0, sticky="ew")
+        self.variable_actions.columnconfigure(0, weight=1, uniform="channel_actions")
+        self.variable_actions.columnconfigure(1, weight=1, uniform="channel_actions")
+        self.firmware_button = RoundedButton(self.variable_actions, text="添加变量", theme=theme, takefocus=0,
                                              command=self.import_symbols)
         self.firmware_button.grid(row=0, column=0, sticky="ew")
-        self.change_firmware_button = RoundedButton(actions, text="更换固件", theme=theme, takefocus=0,
+        self.change_firmware_button = RoundedButton(self.variable_actions, text="更换固件", theme=theme,
+                                                    takefocus=0,
                                                     command=lambda: self.import_symbols(change=True))
         self.change_firmware_button.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+        self.rtt_actions = themed_frame(actions, theme, "card")
+        self.rtt_actions.grid(row=0, column=0, sticky="ew")
+        for column in range(3):
+            self.rtt_actions.columnconfigure(column, weight=1, uniform="channel_actions")
+        self.rtt_add_button = RoundedButton(self.rtt_actions, text="添加字段", theme=theme, takefocus=0,
+                                            command=self.edit_rtt_field)
+        self.rtt_add_button.grid(row=0, column=0, sticky="ew")
+        self.rtt_match_button = RoundedButton(self.rtt_actions, text="匹配字段", theme=theme, takefocus=0,
+                                              command=self.match_rtt_fields)
+        self.rtt_match_button.grid(row=0, column=1, sticky="ew", padx=(6, 0))
+        self.rtt_firmware_button = RoundedButton(self.rtt_actions, text="选择固件", theme=theme, takefocus=0,
+                                                 command=self.choose_firmware)
+        self.rtt_firmware_button.grid(row=0, column=2, sticky="ew", padx=(6, 0))
+        self.rtt_actions.grid_remove()
         # 小窗口也能滚动查看已配置的全部通道，底部添加按钮保持可见。
         list_panel = themed_frame(content, theme, "card")
         list_panel.pack(fill="both", expand=True, pady=(0, 7))
@@ -414,6 +461,7 @@ class App:
             self.channel_canvas, rows, self.channel_rows, event))
         self.channel_canvas.bind("<MouseWheel>", self._scroll_channels)
         self.channel_rows.bind("<MouseWheel>", self._scroll_channels)
+        self._apply_rtt_visibility()
 
     @staticmethod
     def _update_canvas_scrollregion(canvas, content):
@@ -490,6 +538,11 @@ class App:
         self.save_button = RoundedButton(header, text="保存", theme=theme, takefocus=0,
                                          command=self.save_csv, state="disabled")
         self.save_button.pack(side="right", padx=(0, 5))
+        self.archive_var = tk.BooleanVar(value=self.archive_overflow)
+        self.archive_check = ttk.Checkbutton(header, text="溢出转存", variable=self.archive_var,
+                                             style="Settings.TCheckbutton", takefocus=0,
+                                             command=self._archive_toggled)
+        self.archive_check.pack(side="right", padx=(0, 10))
         table_frame = themed_frame(samples, theme, "card")
         table_frame.pack(fill="x", padx=12, pady=(7, 11))
         table_frame.columnconfigure(0, weight=1)
@@ -538,6 +591,7 @@ class App:
         list_frame = themed_frame(content, theme, "card")
         list_frame.grid(row=1, column=0, sticky="nsew")
         self.history_list = tk.Listbox(list_frame, font=(FONT, 9), activestyle="none",
+                                       selectmode="extended",
                                        relief="flat", highlightthickness=1,
                                        highlightbackground=theme.border, highlightcolor=theme.border,
                                        selectbackground=theme.select_bg,
@@ -551,6 +605,7 @@ class App:
         scroll.pack(side="right", fill="y")
         self.history_list.pack(side="left", fill="both", expand=True)
         self.history_list.bind("<<ListboxSelect>>", self._history_selected)
+        self.history_list.bind("<Double-Button-1>", self._history_double_click)
         vars_header = themed_frame(content, theme, "card")
         vars_header.grid(row=2, column=0, sticky="ew", pady=(8, 2))
         label(vars_header, "变量", 9, "muted", anchor="w").pack(side="left")
@@ -762,9 +817,45 @@ class App:
         # 探针切换或重新扫描后清掉旧结果，避免将前一个目标的信息显示给新连接。
         self.device_info = None
         self._device_snapshot = None
+        self._apply_clock_options()
         self._show_device_details()
         self._sync_controls()
         self._refresh_device_tab()
+
+    def _apply_clock_options(self):
+        # J-Link 提供离散档位表时改为只读下拉，并把当前值落到可实际生效的档位。
+        selected = self._selected_probe()
+        options = self._clock_options.get(selected.key) if selected else None
+        values = tuple(_clock_option_text(clock_hz) for clock_hz in options) if options else ()
+        self.clock_entry.configure(values=values)
+        self.rtt_clock_entry.configure(values=values)
+        self._clock_notice = ""
+        if not values:
+            return
+        try:
+            current_hz = round(float(self.clock.get().strip()) * 1_000_000)
+        except ValueError:
+            current_hz = None
+        if current_hz is None:
+            chosen = values[0]
+        else:
+            usable = [clock_hz for clock_hz in options if clock_hz <= current_hz]
+            chosen_hz = usable[0] if usable else options[-1]
+            chosen = _clock_option_text(chosen_hz)
+        previous = self.clock.get().strip()
+        if selected and selected.backend == "jlink":
+            prefix = f"J-Link SWD 可用档位最高 {values[0]} MHz"
+        else:
+            prefix = f"CMSIS-DAP 常用 SWD 档位 {values[-1]}–{values[0]} MHz"
+        if previous != chosen:
+            self.clock.set(chosen)
+            self._persist_rtt_settings()
+            self._clock_notice = f"{prefix}，原 {previous} MHz 已调整为 {chosen} MHz。"
+        else:
+            self._clock_notice = f"{prefix}。"
+        detail = self.detail.get()
+        if self._clock_notice not in detail:
+            self.detail.set(f"{detail}  {self._clock_notice}".strip() if detail else self._clock_notice)
 
     def _refresh_device_tab(self):
         if self._page.get() == "device":
@@ -860,11 +951,16 @@ class App:
         idle = not busy and not self.scanning and not self.reading_device and not self.closing
         editable = not busy and not self.closing
         rtt_enabled = self._rtt_enabled()
+        selected = self._selected_probe()
         self.mode_combo.configure(state="readonly" if idle else "disabled")
         self.probe_combo.configure(state="readonly" if idle else "disabled")
         self.scan_button.configure(state="normal" if idle else "disabled")
-        self.clock_entry.configure(state="normal" if editable else "disabled")
-        self.rtt_clock_entry.configure(state="normal" if editable else "disabled")
+        clock_options = self._clock_options.get(selected.key) if selected else None
+        clock_state = ("disabled" if not editable
+                       else "readonly" if clock_options else "normal")
+        self.clock_entry.configure(state=clock_state)
+        self.rtt_clock_entry.configure(state=clock_state)
+        self.archive_check.configure(state="normal" if editable else "disabled")
         self.rate_combo.configure(state="normal" if idle and not rtt_enabled else "disabled")
         rtt_state = "normal" if idle and rtt_enabled else "disabled"
         self.rtt_address_entry.configure(state=rtt_state)
@@ -880,9 +976,8 @@ class App:
         else:
             self.start_button.configure(
                 text="开始",
-                state="normal" if idle and self.channels and self.probe_combo.current() >= 0 else "disabled")
+                state="normal" if idle and self._display_channels() and self.probe_combo.current() >= 0 else "disabled")
             self.pause_button.configure(text="暂停", style="TButton", state="disabled")
-        selected = self._selected_probe()
         self.device_button.configure(text="重新读取" if self.device_info else "读取详情",
                                      state="normal" if idle and selected else "disabled")
         # 读取期间固定本次时钟输入，结果仍显示所使用的 HSE 频率。
@@ -906,18 +1001,36 @@ class App:
         else:
             feedback = "未发现 USB 调试器。连接探针后点击「扫描」。"
         self.device_feedback.configure(text=feedback)
-        channels = tuple(self.channels)
-        # 开始、连接成功、停止都会切换控件状态，只在通道列表内容变动时重建行。
-        if channels != self._shown_channels:
-            self._show_channels(channels)
+        channels = self._display_channels()
+        variable_channels = tuple(self.channels)
+        # 开始、连接成功、停止都会切换控件状态，只在当前列表或读取方式变动时重建行。
+        shown_key = (rtt_enabled, channels)
+        if shown_key != self._shown_channels:
+            self._show_channels(channels, rtt_enabled)
         for button in self._edit_buttons:
             button.configure(state="normal" if editable else "disabled")
-        self.firmware_button.configure(state="normal" if editable and len(channels) < MAX_CHANNELS else "disabled")
-        self.change_firmware_button.configure(state="normal" if editable and self.firmware_path else "disabled")
+        self.firmware_button.configure(
+            state="normal" if editable and len(variable_channels) < MAX_CHANNELS else "disabled")
+        self.change_firmware_button.configure(
+            state="normal" if editable and self.firmware_path else "disabled")
+        self.rtt_add_button.configure(
+            state="normal" if editable and len(self.rtt_fields) < MAX_CHANNELS else "disabled")
+        self.rtt_match_button.configure(state="normal" if editable else "disabled")
+        self.rtt_firmware_button.configure(
+            text="更换固件" if self.firmware_path else "选择固件",
+            state="normal" if editable else "disabled")
 
-    def _show_channels(self, channels):
-        self._shown_channels = self.timeline.channels = channels
-        self._hidden_channels &= {channel.name for channel in channels}
+    def _display_channels(self):
+        return tuple(self.rtt_fields) if self._rtt_enabled() else tuple(self.channels)
+
+    def _active_hidden_channels(self) -> set[str]:
+        return self._rtt_hidden_channels if self._rtt_enabled() else self._hidden_channels
+
+    def _show_channels(self, channels, rtt_mode):
+        self._shown_channels = (rtt_mode, channels)
+        self.timeline.channels = channels
+        hidden = self._active_hidden_channels()
+        hidden &= {channel.name for channel in channels}
         self.channel_count.configure(text=f"{len(channels)} / {MAX_CHANNELS}")
         self._edit_buttons.clear()
         self._channel_vars.clear()
@@ -925,18 +1038,24 @@ class App:
             child.destroy()
         theme = self.theme
         if not channels:
-            label(self.channel_rows, "从目标固件的 ELF / AXF 添加变量。", 9, "muted",
+            hint = ("点击「匹配字段」从固件结构体自动匹配，或「添加字段」手动定义 RTT 帧格式。" if rtt_mode
+                    else "从目标固件的 ELF / AXF 添加变量。")
+            label(self.channel_rows, hint, 9, "muted",
                   wraplength=220, justify="left").pack(anchor="w", pady=6)
         for index, channel in enumerate(channels):
             row = themed_frame(self.channel_rows, theme, "card", highlight="border")
             row.pack(fill="x", pady=(0, 6))
             color_strip = tk.Frame(row, bg=COLORS[index], width=4)
             color_strip.pack(side="left", fill="y")
-            button = RoundedButton(row, text="编辑", width=4, style="Small.TButton", theme=theme,
-                                   takefocus=0, command=lambda i=index: self.edit_channel(index=i))
+            button = RoundedButton(
+                row, text="编辑", width=4, style="Small.TButton", theme=theme, takefocus=0,
+                command=(lambda i=index: self.edit_rtt_field(index=i)) if rtt_mode
+                else (lambda i=index: self.edit_channel(index=i)))
             button.pack(side="right", padx=(4, 5), pady=2)
             self._edit_buttons.append(button)
-            visible = tk.BooleanVar(value=channel.name not in self._hidden_channels)
+            if rtt_mode:
+                label(row, channel.kind, 8, "muted").pack(side="right", padx=(2, 0))
+            visible = tk.BooleanVar(value=channel.name not in hidden)
             self._channel_vars.append(visible)
             check = tk.Checkbutton(row, variable=visible, bg=theme.card, activebackground=theme.card,
                                    selectcolor=theme.card,
@@ -947,7 +1066,7 @@ class App:
             texts = themed_frame(row, theme, "card")
             texts.pack(side="left", fill="x", expand=True)
             name = channel.name if len(channel.name) < 20 else channel.name[:19] + "…"
-            # 默认只显示通道名称；类型和地址可在「编辑」对话框中查看。
+            # 默认只显示名称；RTT 字段额外在右侧显示数据类型，完整设置在「编辑」中查看。
             label(texts, name, 9, color=COLORS[index], bold=True, anchor="w").pack(fill="x", padx=2)
             # 除「编辑」按钮外，整行任意位置点击都可切换该通道的显示状态。
             for widget in (row, color_strip, check, texts, *texts.winfo_children()):
@@ -964,10 +1083,11 @@ class App:
         return "break"
 
     def _toggle_channel(self, name, variable):
+        hidden = self._active_hidden_channels()
         if variable.get():
-            self._hidden_channels.discard(name)
+            hidden.discard(name)
         else:
-            self._hidden_channels.add(name)
+            hidden.add(name)
         self._apply_channel_visibility()
         self._sync_channel_select_button()
 
@@ -975,11 +1095,13 @@ class App:
         # 有任一通道未勾选时全选，全部勾选时取消全部勾选。
         if not self._channel_vars:
             return
-        select_all = any(channel.name in self._hidden_channels for channel in self.channels)
+        hidden = self._active_hidden_channels()
+        channels = self._display_channels()
+        select_all = any(channel.name in hidden for channel in channels)
         if select_all:
-            self._hidden_channels.clear()
+            hidden.clear()
         else:
-            self._hidden_channels = {channel.name for channel in self.channels}
+            hidden.update(channel.name for channel in channels)
         for variable in self._channel_vars:
             variable.set(select_all)
         self._apply_channel_visibility()
@@ -989,13 +1111,16 @@ class App:
         if not self._channel_vars:
             self.channel_select_button.configure(text="全选", style="TButton", state="disabled")
             return
-        all_selected = not any(channel.name in self._hidden_channels for channel in self.channels)
+        hidden = self._active_hidden_channels()
+        all_selected = not any(channel.name in hidden for channel in self._display_channels())
         self.channel_select_button.configure(
             text="全选", style="Selected.TButton" if all_selected else "TButton", state="normal")
 
     def _apply_channel_visibility(self):
-        hidden = {index for index, channel in enumerate(self.channels) if channel.name in self._hidden_channels}
-        self.timeline.set_hidden(hidden)
+        hidden = self._active_hidden_channels()
+        hidden_indices = {index for index, channel in enumerate(self._display_channels())
+                          if channel.name in hidden}
+        self.timeline.set_hidden(hidden_indices)
 
     def scan(self):
         # 程序启动后立即枚举真实探针，插拔后可手动重新扫描。
@@ -1008,7 +1133,16 @@ class App:
 
         def scan_task():
             try:
-                self.messages.put(("probes", list_probes()))
+                probes, errors = list_probes()
+                clock_options = {}
+                min_hz = round(SWD_CLOCK_MIN_MHZ * 1_000_000)
+                max_hz = round(SWD_CLOCK_MAX_MHZ * 1_000_000)
+                for probe in probes:
+                    try:
+                        clock_options[probe.key] = probe_clock_options(probe, min_hz, max_hz)
+                    except Exception:
+                        clock_options[probe.key] = None
+                self.messages.put(("probes", (probes, errors, clock_options)))
             except Exception as exc:
                 self.messages.put(("scan_error", str(exc) or type(exc).__name__))
 
@@ -1036,7 +1170,7 @@ class App:
             except tk.TclError:
                 pass
         theme = self.theme
-        window = self._dialog("设置", 380, 261)
+        window = self._dialog("设置", 380, 380)
         self._settings_window = window
         content = themed_frame(window, theme, "card")
         content.pack(fill="both", expand=True, padx=18, pady=14)
@@ -1049,6 +1183,22 @@ class App:
         combo.pack(fill="x")
         label(content, "切换后立即生效，并保存到配置文件。", 9, "muted", anchor="w",
               justify="left").pack(fill="x", pady=(8, 0))
+        label(content, "采样缓冲", 12, bold=True).pack(anchor="w", pady=(16, 6))
+        buffer_labels = {
+            50_000: "50k 行",
+            100_000: "100k 行",
+            200_000: "200k 行",
+            500_000: "500k 行",
+            1_000_000: "1000k 行",
+        }
+        buffer_by_label = {text: rows for rows, text in buffer_labels.items()}
+        buffer_var = tk.StringVar(value=buffer_labels.get(self.buffer_rows,
+                                                          buffer_labels[DEFAULT_BUFFER_ROWS]))
+        buffer_combo = ttk.Combobox(content, textvariable=buffer_var,
+                                    values=[buffer_labels[rows] for rows in BUFFER_ROW_OPTIONS],
+                                    state="readonly", font=(FONT, 10))
+        buffer_combo.pack(fill="x")
+        label(content, "下次开始采样时生效。", 9, "muted", anchor="w").pack(fill="x", pady=(6, 0))
         label(content, "历史数据", 12, bold=True).pack(anchor="w", pady=(16, 6))
         skip_var = tk.BooleanVar(value=self.skip_delete_confirm)
         ttk.Checkbutton(content, text="删除历史数据时不再弹出确认", variable=skip_var,
@@ -1063,10 +1213,31 @@ class App:
             if key is not None:
                 self._apply_theme(key)
 
+        def choose_buffer(_event=None):
+            rows = buffer_by_label.get(buffer_var.get())
+            if rows is not None:
+                self._set_buffer_rows(rows)
+
         combo.bind("<<ComboboxSelected>>", choose)
+        buffer_combo.bind("<<ComboboxSelected>>", choose_buffer)
 
     def _set_skip_delete_confirm(self, skip):
         self.skip_delete_confirm = bool(skip)
+        self._persist_rtt_settings()
+
+    def _set_buffer_rows(self, rows):
+        if rows not in BUFFER_ROW_OPTIONS:
+            return
+        self.buffer_rows = rows
+        self._persist_rtt_settings()
+
+    def _archive_toggled(self):
+        self._set_archive_overflow(bool(self.archive_var.get()))
+
+    def _set_archive_overflow(self, enabled):
+        self.archive_overflow = bool(enabled)
+        if hasattr(self, "archive_var") and self.archive_var.get() != self.archive_overflow:
+            self.archive_var.set(self.archive_overflow)
         self._persist_rtt_settings()
 
     def _apply_theme(self, key):
@@ -1147,7 +1318,8 @@ class App:
         try:
             save_settings(self.settings_path, self.channels, path,
                           self._current_rtt_settings(), stamp, self.theme_key,
-                          self.skip_delete_confirm)
+                          self.skip_delete_confirm, self.buffer_rows, self._current_clock_text(),
+                          self.archive_overflow)
         except OSError as exc:
             notices.append(f"通道地址未能保存：{exc}")
         self._firmware_notice = "  ".join(notices)
@@ -1199,7 +1371,8 @@ class App:
         try:
             save_settings(self.settings_path, channels, self.firmware_path,
                           self._current_rtt_settings(), self._firmware_stamp, self.theme_key,
-                          self.skip_delete_confirm)
+                          self.skip_delete_confirm, self.buffer_rows, self._current_clock_text(),
+                          self.archive_overflow)
         except OSError as exc:
             messagebox.showerror("无法保存通道", str(exc), parent=window)
             return False
@@ -1265,6 +1438,262 @@ class App:
             RoundedButton(bar, text="移除通道", theme=self.theme,
                           takefocus=0, command=remove).pack(side="left")
         window.bind("<Return>", lambda _event: save())
+
+    def _apply_rtt_fields(self, fields, parent=None):
+        rtt = self._current_rtt_settings()
+        settings = RTTSettings(rtt.enabled, rtt.address, rtt.channel, tuple(fields))
+        try:
+            save_settings(self.settings_path, self.channels, self.firmware_path,
+                          settings, self._firmware_stamp, self.theme_key,
+                          self.skip_delete_confirm, self.buffer_rows, self._current_clock_text(),
+                          self.archive_overflow)
+        except OSError as exc:
+            messagebox.showerror("无法保存 RTT 字段", str(exc), parent=parent or self.root)
+            return False
+        self.rtt_fields = list(fields)
+        self.settings_error = ""
+        return True
+
+    def _save_rtt_fields(self, fields, window):
+        if not self._apply_rtt_fields(fields, window):
+            return False
+        window.destroy()
+        self._sync_controls()
+        return True
+
+    def _apply_matched_structure(self, structure, window=None):
+        if not self._apply_rtt_fields(structure.fields, window or self.root):
+            return False
+        if window is not None:
+            window.destroy()
+        self._sync_controls()
+        self.detail.set(f"已从固件结构体 {structure.name} 匹配 {len(structure.fields)} 个 RTT 字段。")
+        self.root.after_idle(lambda: self.channel_canvas.yview_moveto(1))
+        return True
+
+    def match_rtt_fields(self):
+        if self.sampling is not None or self.reading_device or self.scanning or self.closing:
+            return
+        path = self.firmware_path
+        if path is None:
+            chosen = filedialog.askopenfilename(
+                parent=self.root, title="选择固件符号文件",
+                filetypes=[("Arm ELF / AXF", "*.elf *.axf *.out"), ("全部文件", "*")])
+            if not chosen:
+                return
+            path = Path(chosen)
+            try:
+                stamp = firmware_stamp(path)
+                if stamp is None:
+                    raise OSError(f"无法读取固件文件：{path}")
+                scan = load_frame_structures(path)
+            except Exception as exc:
+                messagebox.showerror("无法匹配 RTT 字段", f"{path}\n{exc}", parent=self.root)
+                return
+            # 仅用于 RTT 的固件不强制包含可采样 RAM 变量，但仍保存路径供自动查找控制块地址。
+            try:
+                symbols = load_symbols(path)
+            except Exception as exc:
+                self.firmware_path = path
+                self._firmware_stamp = stamp
+                self._firmware_notice = f"已选择固件 {path.name}，变量通道未同步：{exc}"
+                try:
+                    save_settings(self.settings_path, self.channels, path,
+                                  self._current_rtt_settings(), stamp, self.theme_key,
+                                  self.skip_delete_confirm, self.buffer_rows, self._current_clock_text(),
+                          self.archive_overflow)
+                except OSError as save_exc:
+                    messagebox.showerror("无法保存固件设置", str(save_exc), parent=self.root)
+                    return
+                self._sync_controls()
+            else:
+                result = self._apply_firmware_sync(path, stamp, symbols)
+                self._sync_controls()
+                if self._firmware_notice:
+                    self.detail.set(self._firmware_notice)
+                if result.invalid:
+                    self._show_firmware_warning()
+        else:
+            try:
+                scan = load_frame_structures(path)
+            except Exception as exc:
+                messagebox.showerror("无法匹配 RTT 字段", f"{path}\n{exc}", parent=self.root)
+                return
+        if not scan.structures:
+            message = ("未在当前固件的 DWARF 调试信息中找到可用帧结构体。\n\n"
+                       "结构体需满足：字段为受支持的标量类型（u8/i8/u16/i16/u32/i32/f32）、"
+                       "字段数 1–10、成员之间和末尾均无对齐填充（建议使用 #pragma pack(1)），"
+                       "且不含数组、位域或嵌套结构体。也可以继续使用「添加字段」手动配置。")
+            if scan.rejected:
+                details = "\n".join(f"· {name}：{reason}" for name, reason in scan.rejected[:6])
+                if len(scan.rejected) > 6:
+                    details += f"\n· …另有 {len(scan.rejected) - 6} 个"
+                message += f"\n\n已跳过的相似结构体：\n{details}"
+            messagebox.showinfo("RTT 字段匹配", message, parent=self.root)
+            return
+        current = tuple(self.rtt_fields)
+        if len(scan.structures) == 1 and (not current or scan.structures[0].fields == current):
+            self._apply_matched_structure(scan.structures[0])
+            return
+        self._select_frame_structure(scan.structures, path)
+
+    def _select_frame_structure(self, structures, path):
+        current = tuple(self.rtt_fields)
+        current_names = tuple(field.name for field in current)
+        current_size = sum(FORMATS[field.kind].size for field in current)
+
+        def rank(index):
+            structure = structures[index]
+            names = tuple(field.name for field in structure.fields)
+            return (structure.fields == current,
+                    names == current_names,
+                    structure.size == current_size,
+                    bool(current) and names[:len(current)] == current_names,
+                    -index)
+
+        best = max(range(len(structures)), key=rank)
+        window = self._dialog("从固件匹配 RTT 字段", 560, 360)
+        label(window, f"固件 {path.name} 中找到 {len(structures)} 个可用帧结构体，"
+                      "选择后替换当前 RTT 帧字段：", 9, "muted", anchor="w",
+              justify="left", wraplength=520).pack(fill="x", padx=16, pady=(12, 6))
+        tree_frame = themed_frame(window, self.theme, "card")
+        tree_frame.pack(fill="both", expand=True, padx=16)
+        tree = ttk.Treeview(tree_frame, columns=("size", "fields"), show="tree headings",
+                            selectmode="browse", height=8)
+        for key, text, width, stretch in (("#0", "结构体", 145, False),
+                                          ("size", "字节", 52, False),
+                                          ("fields", "字段（帧内顺序）", 300, True)):
+            tree.heading(key, text=text)
+            tree.column(key, width=width, stretch=stretch, anchor="w" if key != "size" else "center")
+        for i, structure in enumerate(structures):
+            preview = ", ".join(f"{field.name} [{field.kind}]" for field in structure.fields)
+            tree.insert("", "end", iid=str(i), text=structure.name,
+                        values=(structure.size, preview))
+        scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+        tree.selection_set(str(best))
+        tree.focus(str(best))
+        tree.see(str(best))
+        bar = themed_frame(window, self.theme, "card")
+        bar.pack(fill="x", padx=16, pady=10)
+
+        def selected_structure():
+            selection = tree.selection()
+            return structures[int(selection[0])] if selection else None
+
+        def apply(_event=None):
+            structure = selected_structure()
+            if structure is not None:
+                self._apply_matched_structure(structure, window)
+            return "break"
+
+        def update_state(_event=None):
+            apply_button.configure(state="normal" if selected_structure() is not None else "disabled")
+
+        def double_click(event):
+            item = tree.identify_row(event.y)
+            if item:
+                tree.selection_set(item)
+                apply()
+                return "break"
+            return None
+
+        apply_button = RoundedButton(bar, text="应用", style="Primary.TButton", theme=self.theme,
+                                     takefocus=0, command=apply)
+        apply_button.pack(side="right")
+        RoundedButton(bar, text="取消", theme=self.theme, takefocus=0,
+                      command=window.destroy).pack(side="left")
+        tree.bind("<<TreeviewSelect>>", update_state)
+        tree.bind("<Double-Button-1>", double_click)
+        window.bind("<Return>", apply)
+        update_state()
+
+    def edit_rtt_field(self, *, index=None):
+        if self.sampling is not None or self.reading_device or self.scanning or self.closing:
+            return
+        original = self.rtt_fields[index] if index is not None else None
+        window = self._dialog("编辑 RTT 字段" if original else "添加 RTT 字段", 400, 245)
+        defaults = (original.name if original else "", original.kind if original else "f32")
+        fields = [tk.StringVar(value=value) for value in defaults]
+        kinds = tuple(FORMATS)
+        for i, title in enumerate(("字段名称", "数据类型")):
+            label(window, title, 9, "muted", anchor="w").pack(fill="x", padx=16, pady=(8, 2))
+            field = (ttk.Entry(window, textvariable=fields[i], font=(FONT, 10)) if i == 0 else
+                     ttk.Combobox(window, textvariable=fields[i], values=kinds,
+                                  state="readonly", font=(FONT, 10)))
+            field.pack(fill="x", padx=16)
+            if i == 0:
+                field.focus_set()
+        label(window, "字段顺序从上到下即帧内字节顺序；RTT 不使用 RAM 地址。", 8, "muted",
+              anchor="w", justify="left").pack(fill="x", padx=16, pady=(8, 0))
+        bar = themed_frame(window, self.theme, "card")
+        bar.pack(fill="x", padx=16, pady=10)
+
+        def save():
+            try:
+                field = RTTField(fields[0].get().strip(), fields[1].get())
+                if any(item.name == field.name for i, item in enumerate(self.rtt_fields) if i != index):
+                    raise ValueError("字段名称已存在。")
+            except ValueError as exc:
+                messagebox.showerror("RTT 字段设置", str(exc), parent=window)
+                return
+            updated = self.rtt_fields.copy()
+            if index is None:
+                updated.append(field)
+            else:
+                updated[index] = field
+            if self._save_rtt_fields(updated, window) and index is None:
+                self.root.after_idle(lambda: self.channel_canvas.yview_moveto(1))
+
+        def remove():
+            updated = self.rtt_fields.copy()
+            del updated[index]
+            self._save_rtt_fields(updated, window)
+
+        def move(delta):
+            target = index + delta
+            if not 0 <= target < len(self.rtt_fields):
+                return
+            updated = self.rtt_fields.copy()
+            updated[index], updated[target] = updated[target], updated[index]
+            self._save_rtt_fields(updated, window)
+
+        RoundedButton(bar, text="保存", style="Primary.TButton", theme=self.theme,
+                      takefocus=0, command=save).pack(side="right")
+        if original is not None:
+            RoundedButton(bar, text="下移", theme=self.theme, takefocus=0, command=lambda: move(1),
+                          state="normal" if index < len(self.rtt_fields) - 1 else "disabled").pack(
+                side="left", padx=(0, 4))
+            RoundedButton(bar, text="上移", theme=self.theme, takefocus=0, command=lambda: move(-1),
+                          state="normal" if index > 0 else "disabled").pack(side="left", padx=(0, 4))
+            RoundedButton(bar, text="移除字段", theme=self.theme, takefocus=0,
+                          command=remove).pack(side="left", padx=(0, 4))
+        window.bind("<Return>", lambda _event: save())
+
+    def choose_firmware(self):
+        if self.sampling is not None or self.reading_device or self.scanning or self.closing:
+            return
+        path = self.firmware_path
+        chosen = filedialog.askopenfilename(parent=self.root, title="选择固件符号文件",
+                                            initialdir=str(path.parent) if path else None,
+                                            filetypes=[("Arm ELF / AXF", "*.elf *.axf *.out"), ("全部文件", "*")])
+        if not chosen:
+            return
+        path = Path(chosen)
+        try:
+            stamp, symbols = self._firmware_symbols(path)
+        except Exception as exc:
+            messagebox.showerror("无法导入固件", f"{path}\n{exc}", parent=self.root)
+            return
+        if path != self.firmware_path or stamp != self._firmware_stamp:
+            result = self._apply_firmware_sync(path, stamp, symbols)
+            self._sync_controls()
+            if self._firmware_notice:
+                self.detail.set(self._firmware_notice)
+            if result.invalid:
+                self._show_firmware_warning()
 
     def import_symbols(self, *, change=False):
         path = self.firmware_path
@@ -1398,12 +1827,21 @@ class App:
         return self.mode.get() == RTT_MODE
 
     def _apply_rtt_visibility(self):
-        if self._rtt_enabled():
+        rtt_enabled = self._rtt_enabled()
+        if rtt_enabled:
             self.variable_fields.grid_remove()
             self.rtt_frame.grid()
         else:
             self.rtt_frame.grid_remove()
             self.variable_fields.grid()
+        if hasattr(self, "variable_actions"):
+            self.channel_title.configure(text="RTT 帧字段" if rtt_enabled else "通道")
+            if rtt_enabled:
+                self.variable_actions.grid_remove()
+                self.rtt_actions.grid()
+            else:
+                self.rtt_actions.grid_remove()
+                self.variable_actions.grid()
 
     def _blur_inputs_on_click(self, event):
         # 只有点击输入类控件本身才保留焦点，其余区域把焦点还给顶层窗口。
@@ -1436,13 +1874,28 @@ class App:
             channel = 0
         if not 0 <= channel <= 15:
             channel = 0
-        return RTTSettings(self._rtt_enabled(), address, channel)
+        return RTTSettings(self._rtt_enabled(), address, channel, tuple(self.rtt_fields))
+
+    def _clock_changed(self, _event=None):
+        self._persist_rtt_settings()
+
+    def _current_clock_text(self):
+        # 输入无效时保留上次已保存的有效档位，避免一次误输入清掉时钟配置。
+        clock = self.clock.get().strip()
+        try:
+            mhz = float(clock)
+            if not SWD_CLOCK_MIN_MHZ <= mhz <= SWD_CLOCK_MAX_MHZ:
+                raise ValueError
+            return clock
+        except ValueError:
+            return load_swd_clock(self.settings_path)
 
     def _persist_rtt_settings(self):
         try:
             save_settings(self.settings_path, self.channels, self.firmware_path,
                           self._current_rtt_settings(), self._firmware_stamp, self.theme_key,
-                          self.skip_delete_confirm)
+                          self.skip_delete_confirm, self.buffer_rows, self._current_clock_text(),
+                          self.archive_overflow)
         except OSError:
             pass
 
@@ -1497,6 +1950,7 @@ class App:
                 return
             # RTT 的采样节奏由目标写入缓冲区决定，采样频率栏在 RTT 模式下不使用。
             rate = None
+            channels = tuple(self.rtt_fields)
         else:
             try:
                 rate_text = self.rate.get().strip()
@@ -1509,13 +1963,14 @@ class App:
                                      f"请输入 1–{MAX_SAMPLE_RATE_HZ} Hz 或选择「{MAX_RATE_OPTION}」。",
                                      parent=self.root)
                 return
+            channels = tuple(self.channels)
         selected = self._selected_probe()
-        if not self.channels or not selected:
+        if not channels or not selected:
             return
-        channels = tuple(self.channels)
         # 采集来源写入 CSV，后端与序列号共同关联本次采集和设备详情；RTT 在来源后加 -rtt。
         source = f"{selected.backend}-rtt" if rtt else selected.backend
-        capture = Capture(channels, rate, source)
+        capture = Capture(channels, rate, source, maxlen=self.buffer_rows,
+                          archive_dir=CAPTURE_DIR if self.archive_overflow else None)
         self._persist_rtt_settings()
         try:
             sampler = SamplingProcess(selected, clock_hz, capture, self.messages, rtt)
@@ -1543,16 +1998,40 @@ class App:
         else:
             self.pause()
 
+    def _flush_archive(self, *, final=False):
+        capture = self.capture
+        if capture is None or not capture.archive_enabled:
+            return ""
+        capture.archive_flush(final=final)
+        if capture.archive_error:
+            return f"自动保存 CSV 失败：{capture.archive_error}"
+        path = capture.archive_path
+        if path is None:
+            return ""
+        self._refresh_history_files()
+        return f"已自动保存至 {path.name}"
+
+    def _flush_archive_on_pause(self):
+        if self.paused and self.sampling is not None and not self.closing:
+            note = self._flush_archive()
+            if note:
+                self.detail.set(
+                    f"采样已暂停，点击「继续」恢复；点击「停止」结束本次采样。  {note}")
+
     def pause(self):
         if self.sampling is None or self.sampling.stopping or self.paused:
             return
         self.paused = True
         self.sampling.request_pause()
         self.status.set("已暂停")
-        self.detail.set("采样已暂停，点击「继续」恢复；点击「停止」结束本次采样。")
+        note = self._flush_archive()
+        detail = "采样已暂停，点击「继续」恢复；点击「停止」结束本次采样。"
+        self.detail.set(f"{detail}  {note}" if note else detail)
         self._sync_controls()
         # 暂停时子进程会送出最后一批样本，稍后再绘制一帧使其显示。
         self.root.after(40, self._request_frame)
+        # 子进程最后一批样本到达后再补写一次尚未转存的行。
+        self.root.after(80, self._flush_archive_on_pause)
 
     def resume(self):
         if self.sampling is None or self.sampling.stopping or not self.paused:
@@ -1605,7 +2084,10 @@ class App:
             if event in ("probes", "scan_error"):
                 self.scanning = False
                 previous = self._selected_probe()
-                self.probes, errors = data if event == "probes" else ([], [data])
+                if event == "probes":
+                    self.probes, errors, self._clock_options = data
+                else:
+                    self.probes, errors, self._clock_options = [], [data], {}
                 options = [f"{probe.backend_name} · {probe.description} · {probe.uid}" for probe in self.probes]
                 self.probe_combo.configure(values=options)
                 # 单个探针自动选中。多个探针时按后端和序列号恢复原选择。
@@ -1634,6 +2116,21 @@ class App:
                     return
                 self.device_info = data
                 self._show_device_details()
+            elif event == "history_loaded":
+                token, path, capture, error, add_extra = data
+                if token != self._history_load_token or self.closing:
+                    continue
+                self._history_loading_path = None
+                if error is not None:
+                    self._refresh_history_files()
+                    messagebox.showerror("无法打开 CSV", f"{path}\n{error}", parent=self.root)
+                else:
+                    if (add_extra and path.parent != CAPTURE_DIR.resolve()
+                            and path not in self._extra_csvs):
+                        self._extra_csvs.append(path)
+                    self._apply_history_capture(path, capture)
+                    if add_extra:
+                        self._refresh_history_files(select=path)
             elif event == "capture":
                 self.capture = data
                 self._capture_path = None
@@ -1655,11 +2152,13 @@ class App:
                 self.sampling = None
                 self.paused = False
                 self._sampling_link = None
+                archive_note = self._flush_archive(final=True)
                 if self.closing:
                     self.close()
                     return
                 self.status.set("采样异常" if data else "已停止")
-                self.detail.set(f"采样异常 · {data}" if data else "采样已停止，可查看或导出已保留样本。")
+                detail = f"采样异常 · {data}" if data else "采样已停止，可查看或导出已保留样本。"
+                self.detail.set(f"{detail}  {archive_note}" if archive_note else detail)
                 self._refresh_device_tab()
             self._sync_controls()
             self._refresh_samples()
@@ -1859,13 +2358,13 @@ class App:
         capture = self.capture
         if not capture or not capture.bounds():
             return
-        # 保存总是按时间戳命名写入 captures 目录，不覆盖其他文件。
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        path = CAPTURE_DIR / f"dap-scope-{stamp}.csv"
-        suffix = 1
+        # 保存总是按来源与时间戳命名写入 captures 目录，不覆盖其他文件。
+        now = datetime.now()
+        path = CAPTURE_DIR / capture_filename(capture.source, now)
+        index = 1
         while path.exists():
-            path = CAPTURE_DIR / f"dap-scope-{stamp}-{suffix}.csv"
-            suffix += 1
+            path = CAPTURE_DIR / capture_filename(capture.source, now, index)
+            index += 1
         self._write_csv(capture, path.resolve())
 
     def save_csv_as(self):
@@ -1877,7 +2376,8 @@ class App:
         except OSError:
             pass
         initialdir = str(self._capture_path.parent) if self._capture_path else str(CAPTURE_DIR)
-        initialfile = self._capture_path.name if self._capture_path else "dap-scope.csv"
+        initialfile = (self._capture_path.name if self._capture_path
+                       else capture_filename(capture.source))
         chosen = filedialog.asksaveasfilename(
             parent=self.root, title="另存采样数据", defaultextension=".csv",
             initialdir=initialdir, initialfile=initialfile, filetypes=[("CSV", "*.csv")])
@@ -1902,23 +2402,33 @@ class App:
         return hasattr(self, "history_list")
 
     def _refresh_history_files(self, select=None):
-        files = []
+        candidates = []
         if CAPTURE_DIR.is_dir():
             try:
-                files = sorted((path.resolve() for path in CAPTURE_DIR.glob("*.csv")),
-                               key=lambda path: path.stat().st_mtime, reverse=True)
+                candidates = [path.resolve() for path in CAPTURE_DIR.glob("*.csv")]
             except OSError:
-                files = []
+                candidates = []
         for path in self._extra_csvs:
-            if path.is_file() and path not in files:
-                files.append(path)
+            if path.is_file() and path not in candidates:
+                candidates.append(path)
+
+        def created_key(path):
+            try:
+                stat = path.stat()
+                stamp = getattr(stat, "st_birthtime_ns", None) or stat.st_ctime_ns
+            except OSError:
+                stamp = 0
+            return stamp, path.name.lower()
+
+        # 严格按文件创建时间倒序排列，重命名不会改变历史数据的位置。
+        files = sorted(candidates, key=created_key, reverse=True)
         self._history_files = files
         if not self._history_layout_ready():
             return
         self.history_list.delete(0, "end")
         for path in files:
             self.history_list.insert("end", path.name)
-        target = select or self._history_loaded_path
+        target = select or self._history_loading_path or self._history_loaded_path
         if target is not None:
             try:
                 index = files.index(target)
@@ -1933,39 +2443,148 @@ class App:
         if not hasattr(self, "history_delete_button"):
             return
         picked = self.history_list.curselection() if self._history_layout_ready() else ()
-        valid = bool(picked) and picked[0] < len(self._history_files)
+        valid = any(index < len(self._history_files) for index in picked)
         self.history_delete_button.configure(state="normal" if valid else "disabled")
 
     def _history_selected(self, _event):
         self._sync_history_delete_button()
         picked = self.history_list.curselection()
-        if not picked or picked[0] >= len(self._history_files):
+        # 多选用于批量删除，不切换当前显示的曲线。
+        if len(picked) != 1 or picked[0] >= len(self._history_files):
             return
         path = self._history_files[picked[0]]
-        if path != self._history_loaded_path:
+        if path != self._history_loaded_path and path != self._history_loading_path:
             self._open_history_csv(path)
+
+    def _history_double_click(self, event):
+        index = self.history_list.nearest(event.y)
+        if index < 0 or index >= len(self._history_files):
+            return "break"
+        bbox = self.history_list.bbox(index)
+        if bbox is None or not bbox[1] <= event.y <= bbox[1] + bbox[3]:
+            return "break"
+        self.history_list.selection_clear(0, "end")
+        self.history_list.selection_set(index)
+        self.history_list.activate(index)
+        self._sync_history_delete_button()
+        self._rename_history_csv(self._history_files[index])
+        return "break"
+
+    def _rename_history_csv(self, path):
+        theme = self.theme
+        window = self._dialog("重命名历史数据", 380, 170)
+        content = themed_frame(window, theme, "card")
+        content.pack(fill="both", expand=True, padx=18, pady=14)
+        label(content, f"为 {path.name} 输入新名称", 9, "muted", anchor="w").pack(fill="x")
+        name_var = tk.StringVar(value=path.stem)
+        entry = ttk.Entry(content, textvariable=name_var, font=(FONT, 10))
+        entry.pack(fill="x", pady=(6, 4))
+        error = label(content, "", 9, "accent", anchor="w")
+        error.pack(fill="x")
+        buttons = themed_frame(content, theme, "card")
+        buttons.pack(fill="x", side="bottom")
+
+        def confirm(_event=None):
+            raw = name_var.get().strip()
+            if not raw:
+                error.configure(text="文件名不能为空。")
+                return
+            name = raw if raw.lower().endswith(".csv") else f"{raw}.csv"
+            if (any(ch in name for ch in '<>:"/\\|?*') or any(ord(ch) < 32 for ch in name)
+                    or name == ".csv" or name.endswith((".", " "))):
+                error.configure(text="文件名包含无效字符。")
+                return
+            target = path.with_name(name)
+            if target == path:
+                window.destroy()
+                return
+            if target.exists():
+                error.configure(text="同名文件已存在。")
+                return
+            if self._history_loading_path == path:
+                self._cancel_history_load()
+            try:
+                path.rename(target)
+            except OSError as exc:
+                error.configure(text=f"重命名失败：{exc}")
+                return
+            if path in self._extra_csvs:
+                self._extra_csvs[self._extra_csvs.index(path)] = target
+            if self._capture_path == path:
+                self._capture_path = target
+            if self._history_loaded_path == path:
+                self._history_loaded_path = target
+                self._update_history_metrics()
+            window.destroy()
+            self._refresh_history_files(select=target)
+            self.detail.set(f"已重命名为 {target.name}")
+
+        RoundedButton(buttons, text="取消", theme=theme, takefocus=0,
+                      command=window.destroy).pack(side="right")
+        RoundedButton(buttons, text="确定", theme=theme, takefocus=0,
+                      command=confirm).pack(side="right", padx=(0, 6))
+        window.bind("<Return>", confirm)
+        entry.focus_set()
+        entry.select_range(0, "end")
+        entry.icursor("end")
 
     def _delete_history_csv(self):
         picked = self.history_list.curselection()
-        if not picked or picked[0] >= len(self._history_files):
+        paths = [self._history_files[index] for index in picked
+                 if 0 <= index < len(self._history_files)]
+        if not paths:
             return
-        path = self._history_files[picked[0]]
-        if not self.skip_delete_confirm and not messagebox.askyesno(
-                "删除历史数据",
-                f"确定要删除以下历史数据吗？\n{path}\n\n此操作不可撤销。",
-                parent=self.root):
-            return
-        try:
-            path.unlink()
-        except OSError as exc:
-            messagebox.showerror("删除失败", str(exc), parent=self.root)
-            return
-        if path in self._extra_csvs:
-            self._extra_csvs.remove(path)
-        if path == self._history_loaded_path:
-            self._clear_history_view()
+        if not self.skip_delete_confirm:
+            if len(paths) == 1:
+                message = f"确定要删除以下历史数据吗？\n{paths[0]}\n\n此操作不可撤销。"
+            else:
+                shown = "\n".join(str(path) for path in paths[:8])
+                if len(paths) > 8:
+                    shown += f"\n… 共 {len(paths)} 个文件"
+                message = f"确定要删除选中的 {len(paths)} 个历史数据吗？\n{shown}\n\n此操作不可撤销。"
+            if not messagebox.askyesno("删除历史数据", message, parent=self.root):
+                return
+        if self._history_loading_path in paths:
+            self._cancel_history_load()
+        failures = []
+        deleted = 0
+        for path in paths:
+            try:
+                path.unlink()
+            except OSError as exc:
+                failures.append(f"{path.name}：{exc}")
+                continue
+            deleted += 1
+            if path in self._extra_csvs:
+                self._extra_csvs.remove(path)
+            if path == self._history_loaded_path:
+                self._clear_history_view()
+        if failures:
+            messagebox.showerror("删除失败", "\n".join(failures), parent=self.root)
         self._refresh_history_files()
-        self.detail.set(f"已删除 {path.name}")
+        if len(paths) == 1 and not failures:
+            self.detail.set(f"已删除 {paths[0].name}")
+        elif failures:
+            self.detail.set(f"已删除 {deleted} 个，{len(failures)} 个删除失败")
+        else:
+            self.detail.set(f"已删除 {deleted} 个历史数据")
+
+    def _update_history_metrics(self):
+        capture = self.history_capture
+        path = self._history_loaded_path
+        if capture is None or path is None:
+            self.history_metrics.configure(text="")
+            return
+        stats = capture.stats()
+        self.history_metrics.configure(
+            text=f"{path.name}  ·  {stats.count:,} 行  ·  {len(capture.channels)} 通道")
+
+    def _cancel_history_load(self):
+        if self._history_loading_path is None:
+            return
+        self._history_load_token += 1
+        self._history_loading_path = None
+        self._update_history_metrics()
 
     def _clear_history_view(self):
         self.history_capture = None
@@ -1994,19 +2613,34 @@ class App:
         if not chosen:
             return
         path = Path(chosen).resolve()
-        if not self._open_history_csv(path):
-            return
-        if path.parent != CAPTURE_DIR.resolve() and path not in self._extra_csvs:
-            self._extra_csvs.append(path)
-        self._refresh_history_files(select=path)
+        self._open_history_csv(path, add_extra=True)
 
-    def _open_history_csv(self, path) -> bool:
+    def _open_history_csv(self, path, *, add_extra=False):
+        if self.closing:
+            return
+        # 大 CSV 在后台线程解析，完成后通过轮询队列回到主线程更新界面。
+        self._history_load_token += 1
+        token = self._history_load_token
+        self._history_loading_path = path
+        self.history_metrics.configure(text=f"{path.name}  ·  正在加载…")
+
+        def load():
+            try:
+                capture = load_csv(path)
+                error = None
+            except Exception as exc:
+                capture = None
+                error = str(exc) or type(exc).__name__
+            self.messages.put(("history_loaded", (token, path, capture, error, add_extra)))
+
         try:
-            capture = load_csv(path)
-        except (OSError, ValueError, csv.Error) as exc:
+            threading.Thread(target=load, name="DAP Scope CSV 加载", daemon=True).start()
+        except RuntimeError as exc:
+            self._cancel_history_load()
             self._refresh_history_files()
             messagebox.showerror("无法打开 CSV", f"{path}\n{exc}", parent=self.root)
-            return False
+
+    def _apply_history_capture(self, path, capture):
         self.history_capture = capture
         self._history_loaded_path = path
         self._rendered_history_cursor = None
@@ -2014,12 +2648,9 @@ class App:
         self.history_timeline.fit_x(HISTORY_TIMEBASE_US)
         self._history_table_columns(capture.channels)
         self._show_history_variables(capture.channels)
-        stats = capture.stats()
-        self.history_metrics.configure(
-            text=f"{path.name}  ·  {stats.count:,} 行  ·  {len(capture.channels)} 通道")
+        self._update_history_metrics()
         self._refresh_history_samples()
         self._request_frame()
-        return True
 
     def _refresh_history_header(self):
         index = TIMEBASE_US.index(self.history_timeline.timebase_us)

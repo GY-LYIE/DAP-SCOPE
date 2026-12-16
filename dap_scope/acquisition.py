@@ -1,5 +1,6 @@
 import bisect
 import csv
+import io
 import re
 import struct
 import threading
@@ -7,6 +8,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from operator import attrgetter
 from statistics import median
 from typing import Protocol
@@ -21,7 +23,7 @@ FORMATS = {
 }
 # 保持 8 路常用配置，并允许直接测试 10 路采样。
 MAX_CHANNELS = 10
-BUFFER_ROWS = 50_000
+BUFFER_ROWS = 200_000
 HIGH_RATE_HZ = 2000  # 定速达到 2 kHz 时启用忙等和采样子进程优先级设置。
 Value = int | float | None
 
@@ -41,6 +43,20 @@ class Channel:
         # 紧凑结构体可以包含非对齐成员，地址仍需容纳完整的采样宽度。
         if not 0 <= self.address <= (1 << 32) - size:
             raise ValueError(f"请输入能容纳 {size} 字节的有效 32 位地址。")
+
+
+@dataclass(frozen=True)
+class RTTField:
+    """RTT 帧内字段定义，只包含名称和数据类型，不使用 RAM 地址。"""
+
+    name: str
+    kind: str
+
+    def __post_init__(self):
+        if not self.name.strip() or any(c in self.name for c in "\r\n\t"):
+            raise ValueError("请输入单行字段名称。")
+        if self.kind not in FORMATS:
+            raise ValueError("请选择有效的数据类型。")
 
 
 @dataclass(frozen=True)
@@ -68,15 +84,36 @@ class Stats:
     hz: float
 
 
+def capture_filename(source: str, when: datetime | None = None, index: int = 0) -> str:
+    """生成带采样来源前缀的默认 CSV 文件名，RTT 与 SWD 通道读取分开命名。"""
+    stamp = (when or datetime.now()).strftime("%Y%m%d-%H%M%S")
+    prefix = "RTT" if source.endswith("-rtt") else "SWD"
+    suffix = f"-{index}" if index else ""
+    return f"{prefix}-{stamp}{suffix}.csv"
+
+
+def _csv_labels(channels: tuple[Channel | RTTField, ...]) -> list[str]:
+    return [f"{c.name} [{c.kind} @ 0x{c.address:08X}]" if isinstance(c, Channel)
+            else f"{c.name} [{c.kind}]" for c in channels]
+
+
 class Capture:
     def __init__(self, channels: tuple[Channel, ...], rate_hz: int | None, source: str,
-                 maxlen: int | None = BUFFER_ROWS):
+                 maxlen: int | None = BUFFER_ROWS, *, archive_dir=None):
         self.channels = channels
         self.rate_hz = rate_hz
         self.source = source
         self._rows = deque(maxlen=maxlen)
         self._lock = threading.Lock()
         self._count = self._missed = self._read_errors = self._first_us = 0
+        # 启用后，环形缓冲将被挤出的旧样本按顺序追加到 captures/ 下的 CSV。
+        self._archive_dir = archive_dir
+        self._archive_file = None
+        self._archive_writer = None
+        self._archive_path = None
+        self._archive_error = ""
+        self._archive_last_sequence: int | None = None
+        self._archive_closed = False
 
     def append(self, sample: Sample):
         self.append_batch((sample,))
@@ -84,14 +121,98 @@ class Capture:
     def append_batch(self, samples: tuple[Sample, ...]):
         if not samples:
             return
+        count = len(samples)
+        missed = sum(sample.missed_before for sample in samples)
+        read_errors = sum(sample.values.count(None) for sample in samples)
+        first_time = samples[0].time_us
         # 每批只持锁一次，时间线可以在批次间读取完整快照。
         with self._lock:
             if not self._count:
-                self._first_us = samples[0].time_us
+                self._first_us = first_time
+            if self._archive_dir is not None and not self._archive_closed:
+                maxlen = self._rows.maxlen
+                if maxlen is not None and len(self._rows) + len(samples) > maxlen:
+                    overflow = len(self._rows) + len(samples) - maxlen
+                    evicted = []
+                    from_rows = min(overflow, len(self._rows))
+                    for _ in range(from_rows):
+                        evicted.append(self._rows.popleft())
+                    from_new = overflow - from_rows
+                    if from_new:
+                        evicted.extend(samples[:from_new])
+                        samples = samples[from_new:]
+                    self._archive_rows_locked(evicted)
             self._rows.extend(samples)
-            self._count += len(samples)
-            self._missed += sum(sample.missed_before for sample in samples)
-            self._read_errors += sum(sample.values.count(None) for sample in samples)
+            self._count += count
+            self._missed += missed
+            self._read_errors += read_errors
+
+    def _archive_rows_locked(self, rows):
+        if not rows or self._archive_error or self._archive_closed:
+            return
+        if self._archive_last_sequence is not None:
+            rows = [row for row in rows if row.sequence > self._archive_last_sequence]
+        if not rows:
+            return
+        try:
+            if self._archive_file is None:
+                self._archive_dir.mkdir(parents=True, exist_ok=True)
+                now = datetime.now()
+                path = self._archive_dir / capture_filename(self.source, now)
+                index = 1
+                while path.exists():
+                    path = self._archive_dir / capture_filename(self.source, now, index)
+                    index += 1
+                output = open(path, "w", newline="", encoding="utf-8-sig")
+                writer = csv.writer(output)
+                writer.writerow(["sequence", "time_us", "source", *_csv_labels(self.channels)])
+                self._archive_file, self._archive_writer = output, writer
+                self._archive_path = path.resolve()
+            for sample in rows:
+                self._archive_writer.writerow(
+                    [sample.sequence, sample.time_us, self.source, *sample.values])
+            self._archive_last_sequence = rows[-1].sequence
+        except OSError as exc:
+            self._archive_error = str(exc) or type(exc).__name__
+
+    def archive_flush(self, *, final=False):
+        # 暂停时把内存缓冲中尚未写入的行补齐并刷盘；停止时再关闭文件。
+        if self._archive_dir is None:
+            return
+        with self._lock:
+            if self._archive_closed:
+                return
+            if self._archive_last_sequence is None:
+                pending = list(self._rows)
+            else:
+                pending = [row for row in self._rows
+                           if row.sequence > self._archive_last_sequence]
+            self._archive_rows_locked(pending)
+            if self._archive_file is not None:
+                try:
+                    self._archive_file.flush()
+                    if final:
+                        self._archive_file.close()
+                except OSError as exc:
+                    self._archive_error = str(exc) or type(exc).__name__
+            if final:
+                self._archive_file = None
+                self._archive_writer = None
+                self._archive_closed = True
+
+    @property
+    def archive_path(self):
+        with self._lock:
+            return self._archive_path
+
+    @property
+    def archive_error(self):
+        with self._lock:
+            return self._archive_error
+
+    @property
+    def archive_enabled(self) -> bool:
+        return self._archive_dir is not None
 
     def bounds(self) -> tuple[int, int] | None:
         with self._lock:
@@ -149,7 +270,7 @@ class Capture:
 
     def export(self, path):
         rows = self.snapshot()
-        labels = [f"{c.name} [{c.kind} @ 0x{c.address:08X}]" for c in self.channels]
+        labels = _csv_labels(self.channels)
         with open(path, "w", newline="", encoding="utf-8-sig") as output:
             writer = csv.writer(output)
             writer.writerow(["sequence", "time_us", "source", *labels])
@@ -158,16 +279,24 @@ class Capture:
 
 
 _CSV_CHANNEL = re.compile(r"^(.*?)\s*\[([A-Za-z0-9_]+)\s*@\s*0x([0-9A-Fa-f]+)\]\s*$")
+_CSV_RTT_FIELD = re.compile(r"^(.*?)\s*\[([A-Za-z0-9_]+)\]\s*$")
 _META_COLUMNS = {"sequence", "time_us", "read_us", "missed_before", "source"}
 
 
-def _parse_channel_header(text: str, index: int) -> Channel:
+def _parse_channel_header(text: str, index: int):
     cleaned = " ".join(text.split())
     match = _CSV_CHANNEL.match(text)
     if match:
         name, kind, address = match.group(1).strip(), match.group(2), match.group(3)
         try:
             return Channel(name, int(address, 16), kind)
+        except ValueError:
+            pass
+    match = _CSV_RTT_FIELD.match(text)
+    if match:
+        name, kind = match.group(1).strip(), match.group(2)
+        try:
+            return RTTField(name, kind)
         except ValueError:
             pass
     # 非本程序导出的列按通用浮点通道处理，仍可使用游标与样本表。
@@ -195,62 +324,97 @@ def _parse_cell(text: str, kind: str):
 def load_csv(path) -> Capture:
     # 读取本程序导出的 CSV，也兼容含时间列与数值列的其他 CSV 文件。
     with open(path, newline="", encoding="utf-8-sig") as source:
-        reader = csv.reader(source)
+        text = source.read()
+    if not text.strip():
+        raise ValueError("CSV 文件为空。")
+    if '"' in text:
+        reader = csv.reader(io.StringIO(text, newline=""))
         try:
             header = next(reader)
         except StopIteration:
             raise ValueError("CSV 文件为空。")
-        names = [name.strip() for name in header]
-        lowered = [name.lower() for name in names]
-        if "time_us" not in lowered:
-            raise ValueError("CSV 缺少 time_us 列。")
-        indices = {name: lowered.index(name) if name in lowered else None
-                   for name in ("sequence", "time_us", "read_us", "missed_before", "source")}
-        channel_columns = [(i, name) for i, name in enumerate(names)
-                           if lowered[i] not in _META_COLUMNS]
-        if not channel_columns:
-            raise ValueError("CSV 中没有可绘制的数值列。")
-        channels = tuple(_parse_channel_header(name, slot)
-                         for slot, (_, name) in enumerate(channel_columns))
-        channel_indices = [i for i, _ in channel_columns]
-        samples = []
-        export_source = None
-        sequence_fallback = 0
-        last_sequence = 0
+        row_iter = enumerate(reader, start=2)
+    else:
+        # 程序导出的数值 CSV 不含引号，按行拆分可显著加快大文件加载。
+        lines = text.splitlines()
+        header = lines[0].split(",")
+        row_iter = ((line_number, line.split(","))
+                    for line_number, line in enumerate(lines[1:], start=2)
+                    if line.strip())
+    names = [name.strip() for name in header]
+    lowered = [name.lower() for name in names]
+    if "time_us" not in lowered:
+        raise ValueError("CSV 缺少 time_us 列。")
+    indices = {name: lowered.index(name) if name in lowered else None
+               for name in ("sequence", "time_us", "read_us", "missed_before", "source")}
+    channel_columns = [(i, name) for i, name in enumerate(names)
+                       if lowered[i] not in _META_COLUMNS]
+    if not channel_columns:
+        raise ValueError("CSV 中没有可绘制的数值列。")
+    channels = tuple(_parse_channel_header(name, slot)
+                     for slot, (_, name) in enumerate(channel_columns))
+    channel_indices = [i for i, _ in channel_columns]
+    f32_only = all(channel.kind == "f32" for channel in channels)
+    time_index = indices["time_us"]
+    sequence_index = indices["sequence"]
+    read_index = indices["read_us"]
+    missed_index = indices["missed_before"]
+    source_index = indices["source"]
+    samples = []
+    export_source = None
+    sequence_fallback = 0
+    last_sequence = 0
 
-        def cell(row, index):
-            return row[index] if index is not None and index < len(row) else ""
-
-        for line_number, row in enumerate(reader, start=2):
-            if not row or all(not value.strip() for value in row):
-                continue
+    for line_number, row in row_iter:
+        if not row or all(not value.strip() for value in row):
+            continue
+        row_len = len(row)
+        time_text = row[time_index].strip() if time_index < row_len else ""
+        try:
+            time_us = int(time_text)
+        except ValueError:
+            raise ValueError(f"第 {line_number} 行的 time_us 无效。")
+        sequence_fallback += 1
+        if sequence_index is not None and sequence_index < row_len:
             try:
-                time_us = int(cell(row, indices["time_us"]).strip())
-            except ValueError:
-                raise ValueError(f"第 {line_number} 行的 time_us 无效。")
-            sequence_fallback += 1
-            try:
-                sequence = int(cell(row, indices["sequence"]).strip())
+                sequence = int(row[sequence_index].strip())
             except ValueError:
                 sequence = sequence_fallback
-            if sequence <= last_sequence:
-                sequence = last_sequence + 1
-            last_sequence = sequence
-            read_text = cell(row, indices["read_us"]).strip()
-            missed_text = cell(row, indices["missed_before"]).strip()
+        else:
+            sequence = sequence_fallback
+        if sequence <= last_sequence:
+            sequence = last_sequence + 1
+        last_sequence = sequence
+        if read_index is None:
+            read_us = 0
+        else:
+            read_text = row[read_index].strip() if read_index < row_len else ""
             try:
                 read_us = int(read_text) if read_text else 0
             except ValueError:
                 read_us = 0
+        if missed_index is None:
+            missed_before = 0
+        else:
+            missed_text = row[missed_index].strip() if missed_index < row_len else ""
             try:
                 missed_before = int(missed_text) if missed_text else 0
             except ValueError:
                 missed_before = 0
-            if export_source is None:
-                export_source = cell(row, indices["source"]).strip() or None
-            values = tuple(_parse_cell(cell(row, index), channel.kind)
-                           for index, channel in zip(channel_indices, channels))
-            samples.append(Sample(sequence, time_us, read_us, missed_before, values))
+        if export_source is None and source_index is not None:
+            source_text = row[source_index].strip() if source_index < row_len else ""
+            export_source = source_text or None
+        if f32_only:
+            try:
+                values = tuple(float(row[index]) for index in channel_indices)
+            except (IndexError, ValueError):
+                values = tuple(_parse_cell(row[index] if index < row_len else "", "f32")
+                               for index in channel_indices)
+        else:
+            values = tuple(
+                _parse_cell(row[index] if index < row_len else "", channel.kind)
+                for index, channel in zip(channel_indices, channels))
+        samples.append(Sample(sequence, time_us, read_us, missed_before, values))
     if not samples:
         raise ValueError("CSV 中没有样本行。")
     capture = Capture(channels, None, export_source or str(path), maxlen=None)

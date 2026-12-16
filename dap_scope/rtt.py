@@ -8,6 +8,12 @@ from .acquisition import Channel, FORMATS, Sample
 RTT_ID = b"SEGGER RTT"
 RTT_HEADER_SIZE = 24  # 16 字节标识 + 上行/下行通道数量各 4 字节。
 RTT_DESCRIPTOR_SIZE = 24  # 名称、缓冲区地址、大小、WrOff、RdOff、Flags 各 4 字节。
+# 高速 RTT 读取按缓冲区约 40% 分批，摊薄每次读取的偏移读和 RdOff 写回开销。
+RTT_BATCH_FRACTION = 0.4
+RTT_BATCH_MAX_BYTES = 4096
+RTT_PACING_MIN_BPS = 20_000
+RTT_PACING_MIN_BUFFER = 4096
+RTT_BATCH_WAIT_MAX_S = 0.010
 
 
 @dataclass(frozen=True)
@@ -103,13 +109,19 @@ class RTTReader:
         paused_at = None
         pending = bytearray()
         frame_size = self._frame.size
+        batch_target = max(frame_size, min(RTT_BATCH_MAX_BYTES,
+                                            int(self.stream.size * RTT_BATCH_FRACTION)))
         sequence = 0
         base_us = None
         last_abs_us = 0
+        rate_bps = 0.0
+        last_snapshot_ns = None
         while not stop.is_set():
             if pause is not None and pause.is_set():
                 if paused_at is None:
                     paused_at = time.perf_counter_ns()
+                    last_snapshot_ns = None
+                    rate_bps = 0.0
                     flush = getattr(sink, "flush", None)
                     if callable(flush):
                         try:
@@ -129,6 +141,8 @@ class RTTReader:
             if paused_at is not None:
                 paused_total_ns += time.perf_counter_ns() - paused_at
                 paused_at = None
+                last_snapshot_ns = None
+                rate_bps = 0.0
             started = time.perf_counter_ns()
             data = self.stream.read()
             ended = time.perf_counter_ns()
@@ -136,6 +150,12 @@ class RTTReader:
                 # Windows 的 Event.wait 受系统定时器粒度影响（约 15 ms），此处用高分辨率 sleep 轮询。
                 time.sleep(0.001)
                 continue
+            if last_snapshot_ns is not None:
+                # 本次读到的数据产生于上次采样 WrOff 至本次采样 WrOff 之间。
+                elapsed_s = max(1, started - last_snapshot_ns) / 1_000_000_000
+                sample_bps = len(data) / elapsed_s
+                rate_bps = sample_bps if rate_bps == 0.0 else rate_bps * 0.5 + sample_bps * 0.5
+            last_snapshot_ns = started
             pending.extend(data)
             count = len(pending) // frame_size
             if not count:
@@ -159,3 +179,22 @@ class RTTReader:
                 sink.append(Sample(sequence, times[index] - base_us, read_us, 0, values))
                 sequence += 1
             last_abs_us = times[-1]
+            if (self.stream.size >= RTT_PACING_MIN_BUFFER
+                    and rate_bps >= RTT_PACING_MIN_BPS
+                    and len(data) < batch_target and batch_target > frame_size):
+                # 读出期间目标仍在写入，这部分已计入下一批可用字节。
+                produced_s = (ended - started) / 1_000_000_000
+                wait_s = batch_target / rate_bps - produced_s
+                if wait_s > 0:
+                    self._wait_batch(min(wait_s, RTT_BATCH_WAIT_MAX_S), stop, pause)
+
+    @staticmethod
+    def _wait_batch(seconds: float, stop, pause) -> None:
+        deadline = time.perf_counter_ns() + int(seconds * 1_000_000_000)
+        while not stop.is_set():
+            if pause is not None and pause.is_set():
+                return
+            remaining_ns = deadline - time.perf_counter_ns()
+            if remaining_ns <= 0:
+                return
+            time.sleep(min(0.001, remaining_ns / 1_000_000_000))

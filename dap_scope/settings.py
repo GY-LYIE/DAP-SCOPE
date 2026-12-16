@@ -1,10 +1,11 @@
 import json
+import math
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from .acquisition import MAX_CHANNELS, Channel
+from .acquisition import BUFFER_ROWS, MAX_CHANNELS, Channel, RTTField
 from .firmware import FirmwareStamp
 from .theme import DEFAULT_THEME, THEME_KEYS
 
@@ -14,6 +15,8 @@ class RTTSettings:
     enabled: bool = False
     address: int | None = None
     channel: int = 0
+    # None 表示旧配置没有单独保存 RTT 帧字段，由调用方从原共享通道列表迁移。
+    fields: tuple[RTTField, ...] | None = None
 
 
 def _settings_path() -> Path:
@@ -25,6 +28,24 @@ def _settings_path() -> Path:
 
 # 地址随项目保存，VS Code 和终端从不同目录启动时也会读取同一份配置。
 CHANNEL_SETTINGS = _settings_path()
+# 实时采样环形缓冲容量档位；20 kHz 采样时分别约对应 2.5、5、10、25、50 秒历史。
+BUFFER_ROW_OPTIONS = (50_000, 100_000, 200_000, 500_000, 1_000_000)
+DEFAULT_BUFFER_ROWS = BUFFER_ROWS
+DEFAULT_SWD_CLOCK_MHZ = "10"
+SWD_CLOCK_MIN_MHZ, SWD_CLOCK_MAX_MHZ = 0.05, 20.0
+
+
+def _format_swd_clock(value) -> str | None:
+    # 只接受 0.05–20 MHz 范围内的有限数值，保存时统一成紧凑文本。
+    if isinstance(value, bool):
+        return None
+    try:
+        mhz = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(mhz) or not SWD_CLOCK_MIN_MHZ <= mhz <= SWD_CLOCK_MAX_MHZ:
+        return None
+    return f"{mhz:g}"
 
 
 def capture_dir() -> Path:
@@ -110,6 +131,44 @@ def load_skip_delete_confirm(path: Path) -> bool:
     return value if isinstance(value, bool) else False
 
 
+def load_buffer_rows(path: Path) -> int:
+    # 实时采样保留的行数；旧配置或无效值使用默认容量。
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return DEFAULT_BUFFER_ROWS
+    if not isinstance(raw, dict):
+        return DEFAULT_BUFFER_ROWS
+    value = raw.get("buffer_rows")
+    if type(value) is int and value in BUFFER_ROW_OPTIONS:
+        return value
+    return DEFAULT_BUFFER_ROWS
+
+
+def load_archive_overflow(path: Path) -> bool:
+    # 默认关闭；开启后环形缓冲溢出的旧样本自动转存 CSV。
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    value = raw.get("archive_overflow")
+    return value if isinstance(value, bool) else False
+
+
+def load_swd_clock(path: Path) -> str:
+    # 记住上次实际选择的 SWD 时钟；旧配置或无效值回退到默认 10 MHz。
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return DEFAULT_SWD_CLOCK_MHZ
+    if not isinstance(raw, dict):
+        return DEFAULT_SWD_CLOCK_MHZ
+    clock = _format_swd_clock(raw.get("swd_clock_mhz"))
+    return clock if clock is not None else DEFAULT_SWD_CLOCK_MHZ
+
+
 def load_rtt_settings(path: Path) -> RTTSettings:
     # RTT 选项存放在同一配置文件的 rtt 字段，旧配置没有该字段时使用默认值。
     try:
@@ -128,12 +187,36 @@ def load_rtt_settings(path: Path) -> RTTSettings:
     channel = rtt.get("channel", 0)
     if type(channel) is not int or not 0 <= channel <= 31:
         channel = 0
-    return RTTSettings(enabled, address, channel)
+    fields = None
+    raw_fields = rtt.get("fields")
+    if raw_fields is not None:
+        parsed = []
+        try:
+            if not isinstance(raw_fields, list) or len(raw_fields) > MAX_CHANNELS:
+                raise ValueError
+            names = set()
+            for item in raw_fields:
+                if not isinstance(item, dict):
+                    raise ValueError
+                name, kind = item.get("name"), item.get("kind")
+                if not isinstance(name, str) or not isinstance(kind, str):
+                    raise ValueError
+                field = RTTField(name, kind)
+                if field.name in names:
+                    raise ValueError
+                names.add(field.name)
+                parsed.append(field)
+        except ValueError:
+            parsed = []
+        fields = tuple(parsed)
+    return RTTSettings(enabled, address, channel, fields)
 
 
 def save_settings(path: Path, channels: list[Channel], firmware: Path | None,
                   rtt: RTTSettings | None = None, firmware_stamp: FirmwareStamp | None = None,
-                  theme: str | None = None, skip_delete_confirm: bool | None = None):
+                  theme: str | None = None, skip_delete_confirm: bool | None = None,
+                  buffer_rows: int | None = None, swd_clock_mhz: str | None = None,
+                  archive_overflow: bool | None = None):
     # 同目录临时文件写完后再替换，写入失败时保留上一次完整的配置。
     pending = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
     pending_path = Path(pending.name)
@@ -147,10 +230,20 @@ def save_settings(path: Path, channels: list[Channel], firmware: Path | None,
                                           "sha256": firmware_stamp.sha256}
             if rtt is not None:
                 data["rtt"] = {"enabled": rtt.enabled, "address": rtt.address, "channel": rtt.channel}
+                if rtt.fields is not None:
+                    data["rtt"]["fields"] = [{"name": field.name, "kind": field.kind}
+                                             for field in rtt.fields]
             if theme is not None and theme in THEME_KEYS:
                 data["theme"] = theme
             if skip_delete_confirm is not None:
                 data["skip_delete_confirm"] = bool(skip_delete_confirm)
+            if buffer_rows in BUFFER_ROW_OPTIONS:
+                data["buffer_rows"] = buffer_rows
+            clock = _format_swd_clock(swd_clock_mhz)
+            if clock is not None:
+                data["swd_clock_mhz"] = clock
+            if archive_overflow is not None:
+                data["archive_overflow"] = bool(archive_overflow)
             json.dump(data, pending, ensure_ascii=False, indent=2)
             pending.write("\n")
         pending_path.replace(path)
