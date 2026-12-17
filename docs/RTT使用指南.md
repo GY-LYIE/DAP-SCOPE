@@ -1,6 +1,6 @@
 # DAP Scope RTT 读取使用指南
 
-维护日期：2026-12-16。
+维护日期：2026-12-17。
 
 本文说明如何修改目标固件、准备固件文件，并在 DAP Scope 中使用 RTT 读取采样数据。按照文中的步骤操作，可以完成从固件写入采样帧到上位机显示波形、保存 CSV 的完整流程。
 
@@ -18,7 +18,7 @@ DAP Scope 的 RTT 读取支持：
 - 原生模式的 SEGGER J-Link
 - 独立的 RTT 帧字段配置：字段类型 `u8`、`i8`、`u16`、`i16`、`u32`、`i32`、`f32`，最多 10 个字段，与变量采样通道分开保存
 
-两种探针在 RTT 模式下使用同一套 SWD 内存访问实现，界面操作步骤相同。
+两种探针在 RTT 模式下使用同一套 `RTTReader` 帧解析流程，界面操作步骤相同，但底层数据来源不同：J-Link 优先使用 DLL 原生 RTT 终端接口（`rtt_start`／`rtt_read`／`rtt_stop`），初始化失败时回退 DLL 批量内存接口；CMSIS-DAP 使用直连批量内存层；无法启用时两类探针都会回退 pyOCD 的内存访问路径。
 
 ## 2. 整体流程
 
@@ -148,7 +148,7 @@ RTT 上行缓冲区是环形缓冲区。目标持续写入，而主机通过 SWD
 缓冲区大小 > 主机两次读取之间可能积累的字节数 × 安全余量
 ```
 
-例如 8 字节帧、1 kHz 写入约为 8 kB/s，建议使用至少 2048 字节缓冲区，并观察实际使用中是否出现数据跳动或漏段。写入速率很高时（例如 20 kHz × 12 B = 240 kB/s），1 KB 缓冲区只有约 4.2 ms 的余量，即使 J-Link 走批量读取也难以持续承接，建议使用 8 KB 缓冲区（至少 4 KB）并提高 SWD 时钟。
+例如 8 字节帧、1 kHz 写入约为 8 kB/s，建议使用至少 2048 字节缓冲区，并观察实际使用中是否出现数据跳动或漏段。写入速率很高时（例如 20 kHz × 12 B = 240 kB/s、20 kHz × 20 B = 400 kB/s 或 20 kHz × 28 B = 560 kB/s），1 KB 缓冲区分别只有约 4.2 ms、2.5 ms 或 1.8 ms 的余量；J-Link PLUS 原生 RTT 在 12 MHz SWD 档位实测消费上限约 440 kB/s（6 MHz 档位约 290 kB/s），4 KB 缓冲区在 560 kB/s 写入下只能容纳 146 帧（约 7.3 ms），8 KB 约 292 帧（约 14.6 ms）。增大缓冲区只能提供启动／抖动余量，不能弥补目标写入速率持续高于探针消费速率时的丢帧，需要提高 SWD 档位或降低目标写入速率／帧长。
 
 ## 4. 第二步：准备固件 ELF／AXF（自动查找地址时可选）
 
@@ -210,7 +210,7 @@ arm-none-eabi-nm -n firmware.elf | grep -E "(_SEGGER_RTT|SEGGER_RTT)$"
 
 1. 尚未选择固件时，会先弹出 ELF／AXF 文件选择框；已选择固件时直接解析当前固件文件。
 2. 程序扫描 DWARF 中的 `struct`／`class` 定义，筛出字段为受支持标量类型（`u8`、`i8`、`u16`、`i16`、`u32`、`i32`、`f32`）、字段数 1–10、成员之间及末尾均无对齐填充的结构体；支持 `typedef struct { ... } SampleFrame;` 这类匿名结构体别名。
-3. 只找到一个可用结构体且当前没有字段时，直接替换为匹配结果；有多个候选时会弹出「从固件匹配 RTT 字段」对话框，列出结构体名称、字节数和字段预览，默认预选与当前帧字段最接近的候选，点击「应用」或双击／回车确认后替换当前 RTT 帧字段。
+3. 只找到一个可用结构体且当前没有字段时，直接替换为匹配结果；有多个候选时会弹出「从固件匹配 RTT 字段」对话框，列出结构体名称、字节数和字段预览，默认预选与当前帧字段最接近的候选，点击「应用」或双击／回车确认后替换当前 RTT 帧字段。对话框顶部提供搜索框，按结构体名称或字段预览不区分大小写实时筛选（`Esc` 清空搜索，再按 `Esc` 关闭对话框）。
 4. 结构体必须使用 `#pragma pack(push, 1)`／`#pragma pack(pop)`（或 `__attribute__((packed))`）消除填充。存在填充、位域、数组或嵌套结构体的结构会被跳过；若未找到候选，提示中会列出因对齐填充被跳过的相似结构体及原因。此时可修正固件打包方式，或改用下面的手动添加方式。
 5. 匹配结果为独立快照：固件后续修改帧结构后需要重新点击「匹配字段」或手动调整，不会自动跟随固件变化。
 
@@ -233,7 +233,7 @@ arm-none-eabi-nm -n firmware.elf | grep -E "(_SEGGER_RTT|SEGGER_RTT)$"
 
 - **RTT 地址（留空自动）**：RTT 控制块地址。留空时自动从已选固件符号表查找 `_SEGGER_RTT`／`SEGGER_RTT`；如果自动查找失败，填写第 4 节从 `.map` 或 `nm` 得到的地址。
 - **通道**：RTT 上行通道号，0–15，默认 0。对应固件中 `SEGGER_RTT_ConfigUpBuffer(0, ...)` 的第一个参数（注意这里的「通道」是 SEGGER RTT 上行通道，与左侧 RTT 帧字段无关）。
-- **SWD MHz**：SWD 时钟频率，默认 10 MHz，选择的档位会保存并在下次启动时恢复（例如上次选 12 MHz 会保留 12 MHz）。扫描到 J-Link 探针后，界面会读取 J-Link 支持的档位并改为只读下拉框，默认只显示 1 MHz 及以上档位（只有探针最高档位低于 1 MHz 时才保留低速档位）；如果当前值不在列表中，会自动选不超过原值的最大可用档位。CMSIS-DAP 没有档位查询接口，下拉框显示 1、2、3、4、5、6、8、10、12、15、20 MHz 常用档位。接线较长或目标不稳定时可降低到 1–4 MHz 重试；高数据率 RTT（例如 20 kHz × 12 B = 240 kB/s）建议使用 4 KB 以上缓冲区并选择较高档位（实测 J-Link PLUS 最高可用 12 MHz）。J-Link 的 RTT 读取通过 J-Link DLL 的批量内存接口进行，不再走 pyOCD 逐字访问；无法启用时自动退回 pyOCD 路径。
+- **SWD MHz**：SWD 时钟频率，默认 10 MHz，选择的档位会保存并在下次启动时恢复（例如上次选 12 MHz 会保留 12 MHz）。扫描到 J-Link 探针后，界面会读取 J-Link 支持的档位并改为只读下拉框，默认只显示 1 MHz 及以上档位（只有探针最高档位低于 1 MHz 时才保留低速档位）；如果当前值不在列表中，会自动选不超过原值的最大可用档位。CMSIS-DAP 没有档位查询接口，下拉框显示 1、2、3、4、5、6、8、10、12、15、20 MHz 常用档位。接线较长或目标不稳定时可降低到 1–4 MHz 重试；高数据率 RTT（例如 20 kHz × 28 B = 560 kB/s）建议使用 4–8 KB 以上缓冲区并选择较高档位；但 J-Link PLUS 最高档位为 12 MHz，原生 RTT 实测消费上限约 436–442 kB/s（约 15.6k–15.8k 帧/秒 @28 B，6 MHz 档位约 288–292 kB/s），持续高于该速率时目标缓冲区会保持满并整帧丢弃（560 kB/s 时约 21%–22%），增大缓冲区只增加启动／抖动余量。J-Link 的 RTT 读取优先使用 DLL 原生 RTT 终端接口（`JLINK_RTTERMINAL_Control`／`Read`，即 pylink `rtt_start`／`rtt_read`／`rtt_stop`），不可用或初始化失败时自动回退 J-Link DLL 批量内存接口（`JLINKARM_ReadMemEx`／`WriteMemEx`），再失败退回 pyOCD；CMSIS-DAP 通过直连 CMSIS-DAP 批量内存层进行（连接时固定 AP 和 32 位 CSW，`RdOff` 写回与下一轮偏移读取合并在同一个 USB 包），无法启用时退回 pyOCD 路径。
 
 ### 5.4 开始采样
 
@@ -242,7 +242,8 @@ arm-none-eabi-nm -n firmware.elf | grep -E "(_SEGGER_RTT|SEGGER_RTT)$"
 1. 通过 SWD 连接探针和目标。
 2. 读取并校验 RTT 控制块头部的 `SEGGER RTT` 标识。
 3. 读取指定上行通道的描述符，确认缓冲区已初始化。
-4. 持续读取 `WrOff`／`RdOff`，取出缓冲区中的数据并按 RTT 帧字段的顺序和类型解析为样本。
+4. 获取上行数据：J-Link 优先以控制块地址启动 DLL 原生 RTT 终端，等待 J-Link 发现与内存描述符大小一致的上行缓冲区后循环读取（由 J-Link 负责 `WrOff`／`RdOff` 和目标缓冲区的后台传输）；若原生接口不可用或启动失败，则与 CMSIS-DAP 一样通过批量内存接口读取 `WrOff`／`RdOff`、复制环形数据并写回 `RdOff`。
+5. 按 RTT 帧字段的顺序和类型把字节流解析为样本。
 
 如果固件正常运行并持续调用 `SEGGER_RTT_Write`，曲线和样本表会出现数据，汇总栏会显示样本行数和实际接收频率；在「设备详情」的「详细信息」中可看到本次采集设定为「RTT 读取」。
 
@@ -250,6 +251,7 @@ arm-none-eabi-nm -n firmware.elf | grep -E "(_SEGGER_RTT|SEGGER_RTT)$"
 - 采样频率栏在 RTT 模式下停用，实际数据节奏由固件写入频率决定。
 - 点击「暂停」会保持探针连接并丢弃暂停期间 RTT 上行缓冲区中的帧，同时继续排空缓冲区避免溢出；点击「继续」恢复读取，暂停时长不计入时间轴。
 - 点击「停止」结束采样后，可以正常浏览、保存 CSV 或另存为。
+- 若目标停止写入（例如烧录新固件后未正确复位、或目标处于故障状态），可点击时间线工具栏「适应横轴」左侧的「复位」按钮通过 SWD 复位目标；正在采样或暂停时点击会先停止采样再复位，复位成功后状态栏显示「已复位」，再点击「开始」即可重新连接。
 
 ### 5.5 保存结果
 
@@ -324,14 +326,15 @@ void scope_1ms(void) {
 | 固件结构体存在但提示「成员之间存在对齐填充」 | 结构体未打包，编译器插入了填充字节，与 RTT 收到的连续字节流不一致 | 使用 `#pragma pack(push, 1)` / `#pragma pack(pop)` 或 `__attribute__((packed))` 后重新编译并点击「匹配字段」 |
 | 提示「读取 RTT 控制块失败」并附带 SWD 错误 | SWD 连接不稳定、地址不可访问、目标未运行 | 检查接线和供电；降低 SWD MHz 后重试；确认地址位于目标 RAM |
 | 开始采样成功但一直没有数据 | 固件未调用写入函数、目标被暂停、上行通道号不对，或 RTT 帧字段总字节数与固件帧不一致导致一直凑不够一帧 | 检查固件是否周期调用 `SEGGER_RTT_Write`；确认目标处于运行状态；核对上行通道号和 RTT 帧字段总字节数 |
+| 状态显示「正在采样」、时间线一直「等待采样」且没有报错 | 探针已连接且 RTT 控制块有效，但目标 `WrOff` 长期等于 `RdOff`（目标写入函数未运行，例如目标处于故障/停机状态、烧录新固件后未正确复位导致启动代码未初始化 `.data`，或旧缓冲区仍残留旧帧）；主机当前没有检测生产者停写超时 | 点击时间线工具栏的「复位」按钮重新复位目标（采样中会先停止采样再复位），复位后重新点击「开始」；若仍无数据，用调试器检查目标是否正常运行；确认 `WrOff` 能随目标写入而增长、帧长与当前 RTT 帧字段一致；若刚更换固件，先完整复位目标并确认新固件已启动 |
 | 数值乱跳、错位或两路数据对调 | RTT 帧字段顺序或类型与固件帧不一致；结构体存在对齐填充；字节序不对 | 对照帧结构检查「RTT 帧字段」的顺序和类型（可用「编辑」中的上移／下移调整）；使用 `#pragma pack(1)`；确认目标为小端 |
 | 一开始正常，后来数值整体错位 | 固件缓冲区溢出时发生半帧截断或读写指针异常 | 使用 `SEGGER_RTT_MODE_NO_BLOCK_SKIP`，增大缓冲区；修正后停止并重新开始采样（必要时复位目标） |
-| 数据更新很慢或大量丢帧 | 目标写得太快、缓冲区太小，或探针内存读取吞吐不足 | 增大 RTT 缓冲区（20 kHz × 12 B 建议 8 KB，4 KB 余量很小）、将 SWD 时钟提高到 20 MHz、降低固件写入频率或减少每帧字节数；也可用 `tools/jlink_rtt_bench.py` 测实际吞吐 |
+| 数据更新很慢或大量丢帧 | 目标写得太快、缓冲区太小，或探针读取吞吐不足 | 增大 RTT 缓冲区（20 kHz × 28 B 时建议 4–8 KB 以上，但只能增加启动／抖动余量）、选择较高 SWD 档位、降低固件写入频率或减少每帧字节数；J-Link 优先走原生 RTT 终端（12 MHz 档位实测约 436–442 kB/s，6 MHz 档位约 288–292 kB/s），初始化失败时会自动回退批量内存路径（28 B 帧约 248 kB/s @ 12 MHz）；持续写入 560 kB/s 时 12 MHz 档位约丢 21%–22% 整帧，需要把目标写入降到约 15 kHz 以下或减少字段；可用 `tools/jlink_rtt_bench.py --rtt-address <控制块地址> --frame-bytes <帧长>` 或 `tools/cmsis_dap_rtt_bench.py` 测实际吞吐；WCH-Link 等 64 字节包探针的块读上限约 145 kB/s（12 B 帧约 12 kHz） |
 | 同一探针无法连接或被占用 | 其他调试器或 RTT Viewer 正在使用探针 | 关闭其他调试会话和 RTT Viewer，重新「扫描」 |
 
 ## 8. 工作原理（便于排查问题）
 
-DAP Scope 的 RTT 读取实现位于 `dap_scope/rtt.py`，核心流程如下：
+DAP Scope 的 RTT 读取由 `dap_scope/rtt.py`（控制块校验与流解析）和 `dap_scope/jlink.py`（J-Link 原生终端适配）实现，核心流程如下：
 
 1. 从控制块地址读取 24 字节头部：
    - 偏移 0：16 字节 `SEGGER RTT` 标识（不足补 0）
@@ -349,14 +352,12 @@ DAP Scope 的 RTT 读取实现位于 `dap_scope/rtt.py`，核心流程如下：
    | 20 | `Flags` | 模式标志 |
 
 3. 校验 `pBuffer`、`SizeOfBuffer` 以及 `WrOff`、`RdOff` 合法性。
-4. 循环读取描述符中的 `WrOff` 和 `RdOff`：
-   - `WrOff == RdOff` 表示没有新数据；
-   - 若 `WrOff > RdOff`，读取 `[RdOff, WrOff)`；
-   - 若 `RdOff` 接近缓冲区末尾，先读到末尾，再从头读到 `WrOff`，处理回绕；
-   - 把新的 `RdOff = WrOff` 写回目标。
+4. 选择读取路径：
+   - **J-Link 原生 RTT 终端（优先）**：完成控制块/描述符校验并触发一次目标内存访问后，调用 `rtt_start(控制块地址)`；由于 J-Link 在后台异步发现控制块，主机轮询 `rtt_get_status()` 与 `rtt_get_buf_descriptor(channel, True)`，要求运行中、`NumUpBuffers > channel` 且发现的缓冲区大小与内存描述符一致（最多等待 1 秒），否则调用 `rtt_stop()` 并回退批量内存路径。成功后每次读取调用 `rtt_read(channel, 缓冲区大小)` 返回新字节，读写指针和目标内存传输由 J-Link DLL 管理；停止、异常或会话退出时调用 `rtt_stop()`。
+   - **批量内存路径（J-Link 初始化失败时，以及 CMSIS-DAP）**：循环读取描述符中的 `WrOff` 和 `RdOff`；`WrOff == RdOff` 表示没有新数据；若 `WrOff > RdOff` 读取 `[RdOff, WrOff)`，若 `RdOff` 接近缓冲区末尾则先读到末尾、再从头读到 `WrOff` 处理回绕；最后把新的 `RdOff = WrOff` 写回目标。
 5. 把读到的字节流按 RTT 帧字段列表的顺序和类型解析为样本。
 
-J-Link 的读取路径会先设置 `Device = Cortex-Mx`，再通过 J-Link DLL 的 `JLINKARM_ReadMemEx` 读取整段数据（按 4 字节对齐合并，非对齐首尾按字节读取），并通过 `JLINKARM_WriteMemEx` 写回 `RdOff`。目标缓冲区不小于 4 KB 且写入速率较高时，`RTTReader` 会按缓冲区约 40%（最多 4096 字节）分批，并在两次读取之间短暂等待以摊薄每轮的偏移读取和写回开销；目标缓冲区较小时保持连续读取。
+J-Link 原生路径在启动前会先设置 `Device = Cortex-Mx`，并经 `JLinkBulkMemory` 读取控制块和描述符完成一次目标内存访问；之后由 J-Link 后台 RTT 读取机制负责目标环形缓冲区的数据搬运和读写指针更新，主机只调用 `JLINK_RTTERMINAL_Read`。只有在原生接口不可用或初始化失败（包括启动超时）时才回退批量内存路径；运行中读取错误会直接停止采样并上报，不会中途切换路径，避免 `RdOff` 与帧对齐状态不一致。回退的 J-Link 批量内存路径每次读取 8 字节 `WrOff`／`RdOff`、按 4 字节对齐用 `JLINKARM_ReadMemEx` 读取数据（首尾非对齐字节单独读取），并通过 `JLINKARM_WriteMemEx` 写回 `RdOff`。CMSIS-DAP 的读取路径通过 `CMSISDAPBulkMemory` 直接使用 CMSIS-DAP 后端的 `DAP_Transfer`／`DAP_TransferBlock` 寄存器访问接口：连接时只选择一次目标 AP 并写入 32 位 CSW，读取时按 MEM-AP 1 KiB 自增页拆分，读取包含首尾字节的完整对齐字再截取，写回 `RdOff` 延迟到下一轮偏移读取时与 TAR 写、DRW 读合并到同一个 USB 包。`RTTReader` 每次读到多少就立即解析多少，不做人工等待；目标缓冲区较大时自然一次读到整段可用数据。
 
 时间戳说明：
 
@@ -381,16 +382,17 @@ J-Link 的读取路径会先设置 `Device = Cortex-Mx`，再通过 J-Link DLL �
 
 - RTT 读取需要修改目标固件，不能用于完全未集成 RTT 的固件。
 - 当前版本的 RTT 时间戳为主机读取时间估算，不是目标端逐样本时间戳；汇总行的漏点在 RTT 模式下固定为 0，目标端 RTT 缓冲区溢出造成的数据丢失上位机无法统计。
-- J-Link 的 RTT 读取通过 DLL 批量内存接口实现，未接入 pylink 原生 RTT 加速接口。J-Link PLUS + Cortex-M4 实测 1 KB 读取约 207–265 kB/s、4 KB 约 232–313 kB/s（对应实际 SWD 6/12 MHz 档位）；端到端 RTT 流在 1 KB 缓冲区、12 字节帧下约 160 kB/s（约 13.3k 帧/秒）。20 kHz × 12 B 需要 240 kB/s，1 KB 缓冲区无法持续承接，建议增大到 4–8 KB（4 KB 余量很小，推荐 8 KB）并选择较高 SWD 档位；也可使用 `tools/jlink_rtt_bench.py` 实测吞吐。数据率仍超过探针批量读上限时，需要降低目标写入频率、减少每帧字节数或改用串口／USB 流式传输。
+- J-Link 的 RTT 读取优先通过 DLL 原生 RTT 终端接口实现：启动前校验内存中的控制块和描述符，`rtt_start` 后最多等待 1 秒确认 J-Link 发现对应上行缓冲区，再读取数据并在停止／异常时 `rtt_stop`；DLL 不支持、初始化失败或等待超时会自动回退 DLL 批量内存接口，再失败回退 pyOCD。运行中读取错误直接停止并报错，不会中途切换路径。J-Link PLUS + Cortex-M4（G431，4 KB 上行缓冲区）实测：5×f32（20 B 帧）目标 400 kB/s 时，12 MHz 档位原生 400.7–401.0 kB/s（受目标写入速率封顶）、批量内存 251.1–251.5 kB/s；改为 7×f32（28 B 帧，20 kHz 需求 560 kB/s）后，12 MHz 档位原生 436.4–442.0 kB/s（15,586–15,786 帧/秒，约 21%–22% 整帧被目标丢弃），6 MHz 档位 288.3–292.1 kB/s（10,298–10,397 帧/秒），批量内存分别 247.8 kB/s 和 191.4 kB/s；`open_sampler` + `RTTReader` 端到端 2 秒 31,575 行、15,714 帧/秒（约 440.0 kB/s），`HostOverflowCount=0`。J-Link PLUS 的 USB 枚举为 Full Speed 12 Mbps、Bulk 端点 64 字节；约 440 kB/s 的消费平台同时受 J-Link 后台 SWD 读取（6 MHz 时约 290 kB/s）与 Full Speed USB／协议开销影响。当前目标 4 KB 缓冲区只能存 146 帧（约 7.3 ms），8 KB 为 292 帧（约 14.6 ms），增大缓冲区只增加启动／抖动余量，不能解决持续丢帧；需要将目标写入降到约 15 kHz 以下（28 B 帧）、减少字段／帧长或换更快的探针／传输。可用 `tools/jlink_rtt_bench.py --rtt-address <控制块地址> --frame-bytes <帧长>` 实测。
+- CMSIS-DAP 的 RTT 读取通过直连批量内存层实现，受探针 USB 协议与固件每字访问开销限制。WCH-Link（USB Full Speed、64 字节包、单包并发）实测批量读约 139–148 kB/s（8 B 单读约 0.24 ms），端到端 12 字节帧 RTT 流约 140–143 kB/s（约 11.7k–11.9k 帧/秒）。Devanarchy `DAP103-BLUEPILL`（STM32F103，CMSIS-DAP v2 Bulk，64 字节 × 32 包）优化前固件 4 KB 块读约 230 kB/s、12 字节帧 RTT 约 17.3k–17.6k 帧/秒（约 208–212 kB/s），5/10/20 MHz 请求下几乎无差异，瓶颈在 F103 固件约 17.5 µs/字的访问开销而不是 SWD 时钟。2026-12-17 烧入 SWD 快速位操作固件（`DAP103-BLUEPILL-DFU.bin`，22,212 字节）后复测：直连层 4 KB 块读约 14.566 ms（281.2 kB/s，约 14.2 µs/字），12 字节帧 RTT 流约 239.5 kB/s、19,959 帧/秒（pyOCD 路径 19,367 帧/秒），与 J-Link 12 MHz 批量内存路径（约 19.8k 帧/秒，12 B 帧）基本持平，并接近 20 kHz × 12 B = 240 kB/s 的目标；实际每个 SWD 位约 22 个 CPU 周期，未达到仅按指令条数估算的 7–9 Mbit/s。随后将同一快速路径的请求头、ACK、32 位读写数据与奇偶位改为手写内联汇编（DAP42 提交 `f210946`）并升级后复测：直连层 4 KiB 块读约 11.884 ms（344.7 kB/s，约 11.6 µs/字，P50 11.750 ms），12 字节帧 RTT 流约 309.8 kB/s、25,756 帧/秒（pyOCD 路径 280.6 kB/s、23,335 帧/秒；`RTTReader` 端到端 25,152 帧/秒、约 301.8 kB/s）；SWD 请求 5/10/20 MHz 下 4 KiB 块读约 126.6/344.7/347.9 kB/s，10 与 20 MHz 基本持平，5 MHz 明显下降。可用 `tools/cmsis_dap_rtt_bench.py` 实测。
 - 当前帧协议没有帧头、序号或校验字段，主机按固定帧长连续切分字节流。固件侧必须保证帧完整、顺序稳定；如果人为插入文本或发生半帧截断，后续数据可能错位。
 - RTT 帧字段与变量采样通道分开维护，重新选择固件时只同步变量采样通道地址，不会自动更新 RTT 帧字段；固件帧格式变化后需手动核对并调整字段或重新点击「匹配字段」。
 - 「匹配字段」依赖固件保留 DWARF 调试信息，且只识别成员全部为受支持标量、无填充、无数组／位域／嵌套结构体的结构体；不满足条件时仍需手动配置 RTT 帧字段。
-- 本版本 CMSIS-DAP 的 RTT 路径尚未在实机验证，J-Link 路径已在目标 SRAM 暂存区和实际 RTT 固件上验证；首次接入建议按第 6 节的简单示例逐步确认。
+- CMSIS-DAP 的 RTT 路径已在 WCH-Link、DAP103-BLUEPILL（含优化固件）+ 运行中 RTT 固件上实机验证（见第 8 节与 `tools/cmsis_dap_rtt_bench.py`）；J-Link 路径已在目标 SRAM 暂存区和实际 RTT 固件上验证，2026-12-17 新增的原生 RTT 终端已在 J-Link PLUS + G431 上验证吞吐（5×f32 20 B 帧及 7×f32 28 B 帧，当前 12 MHz 档位消费上限约 440 kB/s）、暂停／停止清理、初始化失败自动回退和运行中错误上报（见 `tools/jlink_rtt_bench.py`）。首次接入其他探针建议按第 6 节的简单示例逐步确认。
 
 相关实现与说明：
 
 - [项目文档](项目文档.md#rtt-读取)
-- [README：RTT 读取](../README.zh-CN.md#rtt-读取)
+- [README：功能概览](../README.zh-CN.md#功能概览)
 - [提高采样频率：RTT 方案](提高采样频率.md#33-rtt)
-- 吞吐自测：[`tools/jlink_rtt_bench.py`](../tools/jlink_rtt_bench.py)
-- 源码：[`dap_scope/rtt.py`](../dap_scope/rtt.py)、[`dap_scope/jlink.py`](../dap_scope/jlink.py)、[`dap_scope/probe.py`](../dap_scope/probe.py)
+- 吞吐自测：[`tools/jlink_rtt_bench.py`](../tools/jlink_rtt_bench.py)、[`tools/cmsis_dap_rtt_bench.py`](../tools/cmsis_dap_rtt_bench.py)
+- 源码：[`dap_scope/rtt.py`](../dap_scope/rtt.py)、[`dap_scope/jlink.py`](../dap_scope/jlink.py)、[`dap_scope/cmsis_dap.py`](../dap_scope/cmsis_dap.py)、[`dap_scope/probe.py`](../dap_scope/probe.py)
