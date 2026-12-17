@@ -412,6 +412,11 @@ class RoundedButton(tk.Canvas):
                 return theme.button_disabled_bg, theme.button_disabled_fg, theme.button_border
             background = theme.toggle_hover if (self._hover or self._pressed) else theme.toggle_bg
             return background, theme.toggle_fg, theme.toggle_border
+        if style == "Accent.TButton":
+            if disabled:
+                return theme.accent_disabled, theme.accent_disabled_fg, theme.accent_disabled
+            background = theme.accent_active if (self._hover or self._pressed) else theme.accent
+            return background, theme.on_accent, background
         if disabled:
             return theme.button_disabled_bg, theme.button_disabled_fg, theme.button_border
         background = theme.button_hover if (self._hover or self._pressed) else theme.button_bg

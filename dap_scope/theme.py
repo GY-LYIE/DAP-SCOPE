@@ -2,6 +2,7 @@ from dataclasses import dataclass, fields
 
 
 FONT = "Microsoft YaHei UI"
+MONO_FONT = "Consolas"
 
 
 @dataclass(frozen=True)

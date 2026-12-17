@@ -15,7 +15,7 @@ from .acquisition import (FORMATS, MAX_CHANNELS, Capture, Channel, ColumnarCaptu
 from .device_details import DeviceDetails, read_device_details
 from .firmware import (find_symbol_address, firmware_stamp, load_frame_structures, load_symbols,
                        relink_channels)
-from .probe import ProbeInfo, list_probes, probe_clock_options
+from .probe import ProbeInfo, list_probes, probe_clock_options, reset_target as reset_probe_target
 from .rtt import RTTConfig
 from .sampling_process import SamplingProcess
 from .settings import (BUFFER_ROW_OPTIONS, CAPTURE_DIR, CHANNEL_SETTINGS, DEFAULT_BUFFER_ROWS,
@@ -23,7 +23,7 @@ from .settings import (BUFFER_ROW_OPTIONS, CAPTURE_DIR, CHANNEL_SETTINGS, DEFAUL
                        load_firmware_stamp, load_history_last_file, load_history_timebase,
                        load_rtt_settings, load_settings, load_skip_delete_confirm,
                        load_swd_clock, load_theme, save_settings)
-from .theme import FONT, THEME_ROLES, THEMES, Theme, get_theme
+from .theme import FONT, MONO_FONT, THEME_ROLES, THEMES, Theme, get_theme
 from .timeline import COLORS, TIMEBASE_US, Timeline, display_value, short_time, timebase_label
 from .widgets import (PARENT_BG, RoundedButton, RoundedPanel, checkbox_images, theme_widget,
                       themed_frame)
@@ -112,8 +112,12 @@ class App:
         self.paused = False
         self.messages = queue.SimpleQueue()
         self.scanning = False
-        # 详情与采样都需独占探针。采样统计关联发起该次采集的探针及 SWD 设定。
+        # 详情、复位与采样都需独占探针。采样统计关联发起该次采集的探针及 SWD 设定。
         self.reading_device = False
+        self._resetting = False
+        # 采样中点击复位时先停止采样，收到 stopped 后再打开会话复位目标。
+        self._pending_reset: tuple[ProbeInfo, int] | None = None
+        self._reset_note = ""
         self.device_info: DeviceDetails | None = None
         # 暂停或采样占用探针时沿用上次读取成功的设备信息，避免界面被占位内容替换。
         self._device_snapshot: DeviceDetails | None = None
@@ -539,6 +543,10 @@ class App:
                               ("适应横轴", self.timeline.fit_x)):
             button = RoundedButton(toolbar, text=title, theme=theme, takefocus=0, command=action)
             button.pack(side="right", padx=(5, 0))
+        # 复位按钮放在「适应横轴」左侧；后 pack 的右侧控件会排在更左侧。
+        self.reset_button = RoundedButton(toolbar, text="复位", theme=theme, style="Accent.TButton",
+                                          takefocus=0, command=self._reset_target)
+        self.reset_button.pack(side="right", padx=(5, 0))
         # 操作提示与游标读数移到标题旁，腾出此前底部提示占用的绘图高度。
         self.chart_note = label(toolbar, CHART_HELP, 9, "muted", anchor="w")
         self.chart_note.pack(side="left", fill="x", expand=True, padx=(9, 4))
@@ -609,7 +617,8 @@ class App:
                       command=self._open_history_dir).grid(row=0, column=1, sticky="ew", padx=(6, 0))
         list_frame = themed_frame(content, theme, "card")
         list_frame.grid(row=1, column=0, sticky="nsew")
-        self.history_list = tk.Listbox(list_frame, font=(FONT, 9), activestyle="none",
+        # 等宽字体让 SWD-/RTT- 前缀与时间戳逐列对齐。
+        self.history_list = tk.Listbox(list_frame, font=(MONO_FONT, 9), activestyle="none",
                                        selectmode="extended",
                                        relief="flat", highlightthickness=1,
                                        highlightbackground=theme.border, highlightcolor=theme.border,
@@ -914,7 +923,8 @@ class App:
 
     def _read_device(self, *, automatic=False):
         selected = self._selected_probe()
-        if not selected or self.reading_device or self.scanning or self.sampling is not None or self.closing:
+        if (not selected or self.reading_device or self.scanning or self.sampling is not None
+                or self._resetting or self.closing):
             return
         try:
             clock_hz = self._swd_clock_hz()
@@ -944,6 +954,49 @@ class App:
         except RuntimeError as exc:
             self.messages.put(("device_details", DeviceDetails(
                 (("设备", selected.description), ("序列号 / ID", selected.uid)), error=str(exc))))
+
+    def _reset_target(self):
+        if (self.closing or self._resetting or self._pending_reset is not None
+                or self.scanning or self.reading_device):
+            return
+        selected = self._selected_probe()
+        if not selected:
+            return
+        try:
+            clock_hz = self._swd_clock_hz()
+        except ValueError:
+            messagebox.showerror("复位", f"SWD 时钟为 {SWD_CLOCK_RANGE_TEXT}。", parent=self.root)
+            return
+        if self.sampling is not None:
+            # 探针由采样子进程独占，先停止并回收采样会话，再统一复位目标。
+            self._pending_reset = (selected, clock_hz)
+            if not self.sampling.stopping:
+                self.stop()
+            self.status.set("正在停止")
+            self.detail.set("正在停止采样，随后复位目标…")
+            self._sync_controls()
+            return
+        self._start_reset(selected, clock_hz)
+
+    def _start_reset(self, selected: ProbeInfo, clock_hz: int, note: str = ""):
+        self._resetting = True
+        self._reset_note = note
+        self.status.set("正在复位")
+        self.detail.set("正在通过 SWD 复位目标…")
+        self._sync_controls()
+
+        def reset():
+            try:
+                method = reset_probe_target(selected, clock_hz)
+                self.messages.put(("reset_done", ("", method)))
+            except Exception as exc:
+                self.messages.put(("reset_done", (str(exc) or type(exc).__name__, "")))
+
+        try:
+            # 打开探针和 SWD 复位可能耗时，放到后台线程避免阻塞 Tk。
+            threading.Thread(target=reset, name="DAP Scope 目标复位").start()
+        except RuntimeError as exc:
+            self.messages.put(("reset_done", (str(exc) or type(exc).__name__, "")))
 
     def _show_device_details(self):
         info = self.device_info
@@ -995,7 +1048,8 @@ class App:
 
     def _sync_controls(self):
         busy = self.sampling is not None
-        idle = not busy and not self.scanning and not self.reading_device and not self.closing
+        idle = (not busy and not self.scanning and not self.reading_device
+                and not self._resetting and not self.closing)
         editable = not busy and not self.closing
         rtt_enabled = self._rtt_enabled()
         selected = self._selected_probe()
@@ -1027,12 +1081,18 @@ class App:
             self.pause_button.configure(text="暂停", style="TButton", state="disabled")
         self.device_button.configure(text="重新读取" if self.device_info else "读取详情",
                                      state="normal" if idle and selected else "disabled")
+        reset_state = ("disabled" if self._resetting or self._pending_reset is not None
+                       or self.closing or not selected or self.scanning or self.reading_device
+                       else "normal")
+        self.reset_button.configure(text="复位", state=reset_state)
         # 读取期间固定本次时钟输入，结果仍显示所使用的 HSE 频率。
         self.device_hse.configure(state="normal" if idle else "disabled")
         if self.reading_device:
             feedback = "正在读取调试器和 SWD 目标…"
         elif self.scanning:
             feedback = "正在扫描 USB 调试器…"
+        elif self._resetting:
+            feedback = "正在复位目标…"
         elif busy:
             feedback = "采样会话正在使用探针。停止采样后可重新读取。"
         elif self.device_info:
@@ -1171,7 +1231,8 @@ class App:
 
     def scan(self):
         # 程序启动后立即枚举真实探针，插拔后可手动重新扫描。
-        if self.scanning or self.reading_device or self.sampling is not None or self.closing:
+        if (self.scanning or self.reading_device or self.sampling is not None
+                or self._resetting or self.closing):
             return
         self.scanning = True
         self.status.set("正在扫描")
@@ -1599,10 +1660,52 @@ class App:
                     -index)
 
         best = max(range(len(structures)), key=rank)
-        window = self._dialog("从固件匹配 RTT 字段", 560, 360)
+        previews = [", ".join(f"{field.name} [{field.kind}]" for field in structure.fields)
+                    for structure in structures]
+        window = self._dialog("从固件匹配 RTT 字段", 560, 400)
         label(window, f"固件 {path.name} 中找到 {len(structures)} 个可用帧结构体，"
                       "选择后替换当前 RTT 帧字段：", 9, "muted", anchor="w",
               justify="left", wraplength=520).pack(fill="x", padx=16, pady=(12, 6))
+        search_frame = themed_frame(window, self.theme, "card")
+        search_frame.pack(fill="x", padx=16, pady=(0, 6))
+        search_var = tk.StringVar()
+        search_entry = ttk.Entry(search_frame, textvariable=search_var, font=(FONT, 9))
+        search_entry.pack(fill="x")
+        search_hint = theme_widget(
+            tk.Label(search_frame, text="搜索结构体名称或字段…", font=(FONT, 9), anchor="w"),
+            self.theme, background="input_bg", foreground="muted")
+        search_hint.place(x=9, rely=0.5, anchor="w")
+        search_focused = False
+
+        def update_hint():
+            show = not search_focused and not search_var.get()
+            if show:
+                search_hint.place(x=9, rely=0.5, anchor="w")
+                search_hint.lift()
+            else:
+                search_hint.place_forget()
+
+        def search_focus_in(_event=None):
+            nonlocal search_focused
+            search_focused = True
+            update_hint()
+
+        def search_focus_out(_event=None):
+            nonlocal search_focused
+            search_focused = False
+            update_hint()
+
+        def focus_search(_event=None):
+            search_entry.focus_set()
+            return "break"
+
+        search_hint.bind("<Button-1>", focus_search)
+        search_entry.bind("<FocusIn>", search_focus_in)
+        search_entry.bind("<FocusOut>", search_focus_out)
+        search_entry.bind("<Control-a>", lambda _event: (search_entry.select_range(0, "end"),
+                                                         search_entry.icursor("end"), "break")[-1])
+        search_entry.bind("<Control-A>", lambda _event: (search_entry.select_range(0, "end"),
+                                                         search_entry.icursor("end"), "break")[-1])
         tree_frame = themed_frame(window, self.theme, "card")
         tree_frame.pack(fill="both", expand=True, padx=16)
         tree = ttk.Treeview(tree_frame, columns=("size", "fields"), show="tree headings",
@@ -1612,17 +1715,10 @@ class App:
                                           ("fields", "字段（帧内顺序）", 300, True)):
             tree.heading(key, text=text)
             tree.column(key, width=width, stretch=stretch, anchor="w" if key != "size" else "center")
-        for i, structure in enumerate(structures):
-            preview = ", ".join(f"{field.name} [{field.kind}]" for field in structure.fields)
-            tree.insert("", "end", iid=str(i), text=structure.name,
-                        values=(structure.size, preview))
         scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side="right", fill="y")
         tree.pack(side="left", fill="both", expand=True)
-        tree.selection_set(str(best))
-        tree.focus(str(best))
-        tree.see(str(best))
         bar = themed_frame(window, self.theme, "card")
         bar.pack(fill="x", padx=16, pady=10)
 
@@ -1639,6 +1735,39 @@ class App:
         def update_state(_event=None):
             apply_button.configure(state="normal" if selected_structure() is not None else "disabled")
 
+        def refresh_filter(*_args):
+            update_hint()
+            query = search_var.get().strip().casefold()
+            selection = tree.selection()
+            previous = selection[0] if selection else None
+            tree.delete(*tree.get_children())
+            visible = []
+            for i, structure in enumerate(structures):
+                if query and query not in structure.name.casefold() \
+                        and query not in previews[i].casefold():
+                    continue
+                tree.insert("", "end", iid=str(i), text=structure.name,
+                            values=(structure.size, previews[i]))
+                visible.append(str(i))
+            if visible:
+                if previous in visible:
+                    target = previous
+                elif str(best) in visible:
+                    target = str(best)
+                else:
+                    target = visible[0]
+                tree.selection_set(target)
+                tree.focus(target)
+                tree.see(target)
+            update_state()
+
+        def clear_search_or_close(_event=None):
+            if search_var.get():
+                search_var.set("")
+                return "break"
+            window.destroy()
+            return "break"
+
         def double_click(event):
             item = tree.identify_row(event.y)
             if item:
@@ -1652,10 +1781,13 @@ class App:
         apply_button.pack(side="right")
         RoundedButton(bar, text="取消", theme=self.theme, takefocus=0,
                       command=window.destroy).pack(side="left")
+        search_var.trace_add("write", refresh_filter)
         tree.bind("<<TreeviewSelect>>", update_state)
         tree.bind("<Double-Button-1>", double_click)
         window.bind("<Return>", apply)
-        update_state()
+        window.bind("<Escape>", clear_search_or_close)
+        refresh_filter()
+        search_entry.focus_set()
 
     def edit_rtt_field(self, *, index=None):
         if self.sampling is not None or self.reading_device or self.scanning or self.closing:
@@ -1980,7 +2112,8 @@ class App:
         return round(clock_mhz * 1_000_000)
 
     def start(self):
-        if self.sampling is not None or self.scanning or self.reading_device or self.closing:
+        if (self.sampling is not None or self.scanning or self.reading_device
+                or self._resetting or self.closing):
             return
         self._refresh_firmware_if_changed()
         try:
@@ -2103,8 +2236,8 @@ class App:
         if self._history_load_cancel is not None:
             self._history_load_cancel.set()
         self._persist_rtt_settings()
-        if self.reading_device:
-            # 详情线程在关闭 SWD／USB 后才会送回结果，等待现有轮询完成关闭。
+        if self.reading_device or self._resetting:
+            # 详情／复位线程在关闭 SWD／USB 后才会送回结果，等待现有轮询完成关闭。
             self._sync_controls()
             return
         if self.sampling is None:
@@ -2169,6 +2302,24 @@ class App:
                     return
                 self.device_info = data
                 self._show_device_details()
+            elif event == "reset_done":
+                error, method = data
+                note = self._reset_note
+                self._reset_note = ""
+                self._resetting = False
+                if self.closing:
+                    self.close()
+                    return
+                if error:
+                    self.status.set("复位失败")
+                    detail = f"目标复位失败 · {error}"
+                else:
+                    self.status.set("已复位")
+                    detail = f"目标已复位 · {method}"
+                    self.device_info = None
+                self.detail.set(f"{detail}  {note}" if note else detail)
+                if not error:
+                    self._refresh_device_tab()
             elif event == "history_started":
                 token, path, capture, add_extra = data
                 if token != self._history_load_token or self.closing:
@@ -2247,13 +2398,19 @@ class App:
                 self.paused = False
                 self._sampling_link = None
                 archive_note = self._flush_archive(final=True)
+                pending_reset = self._pending_reset
+                self._pending_reset = None
                 if self.closing:
                     self.close()
                     return
-                self.status.set("采样异常" if data else "已停止")
-                detail = f"采样异常 · {data}" if data else "采样已停止，可查看或导出已保留样本。"
-                self.detail.set(f"{detail}  {archive_note}" if archive_note else detail)
-                self._refresh_device_tab()
+                if pending_reset is not None:
+                    note = archive_note or (f"采样异常 · {data}" if data else "")
+                    self._start_reset(*pending_reset, note=note)
+                else:
+                    self.status.set("采样异常" if data else "已停止")
+                    detail = f"采样异常 · {data}" if data else "采样已停止，可查看或导出已保留样本。"
+                    self.detail.set(f"{detail}  {archive_note}" if archive_note else detail)
+                    self._refresh_device_tab()
             self._sync_controls()
             self._refresh_samples()
             self._request_frame()
@@ -2611,7 +2768,7 @@ class App:
         self.history_list.see(index)
         self._sync_history_delete_button()
         name_var = tk.StringVar(value=path.name)
-        entry = tk.Entry(self._history_list_frame, font=(FONT, 9), relief="flat",
+        entry = tk.Entry(self._history_list_frame, font=(MONO_FONT, 9), relief="flat",
                          bd=0, highlightthickness=1)
         theme_widget(entry, self.theme, background="input_bg", foreground="ink",
                      selectbackground="select_bg", selectforeground="ink",
