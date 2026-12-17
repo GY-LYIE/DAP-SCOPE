@@ -3,12 +3,15 @@ import math
 import os
 import struct
 import sys
+import time
 from contextlib import suppress
 from pathlib import Path
 
 from pylink import JLink
 from pylink.library import Library
 from pyocd.probe.jlink_probe import JLinkProbe
+
+from .rtt import RTTError, read_rtt_layout
 
 
 class _HSSMemBlock(ctypes.Structure):
@@ -167,16 +170,126 @@ class JLinkBulkMemory:
         self._write_chunk(address & 0xFFFFFFFF, bytes(values), 1)
 
 
+def _cortex_device(session) -> str | None:
+    """返回可用于 J-Link 命令的 Cortex-M 内核名。"""
+    try:
+        cores = getattr(session.target, "cores", None)
+        core = next(iter(cores.values())) if cores else None
+        device = getattr(core, "name", "") if core else ""
+    except Exception:
+        return None
+    return device if device.startswith("Cortex-M") else None
+
+
+class JLinkNativeRTTStream:
+    """通过 J-Link DLL 原生 RTT 终端接口读取上行缓冲区。
+
+    控制块和通道描述符先经批量内存接口校验并完成一次目标内存访问，随后由
+    J-Link 启动后台 RTT 读取；数据读取和 RdOff 写回都由 DLL 完成。
+    """
+
+    START_TIMEOUT_S = 1.0
+    POLL_INTERVAL_S = 0.002
+
+    def __init__(self, link, device: str | None, control_block: int, channel: int):
+        dll = getattr(link, "_dll", None)
+        if dll is None:
+            raise OSError("J-Link DLL 不可用。")
+        for name in ("JLINK_RTTERMINAL_Control", "JLINK_RTTERMINAL_Read"):
+            if not hasattr(dll, name):
+                raise OSError("当前 SEGGER J-Link DLL 不支持原生 RTT 接口。")
+        for name in ("rtt_start", "rtt_get_status", "rtt_get_buf_descriptor", "rtt_read", "rtt_stop"):
+            if not callable(getattr(link, name, None)):
+                raise OSError("当前 pylink 不支持原生 RTT 接口。")
+        # J-Link 必须先选择 Cortex-M 内核并成功访问目标内存，之后 rtt_start
+        # 才能发现控制块；否则调用不会报错，但状态里没有任何上行缓冲区。
+        memory = JLinkBulkMemory(link, device)
+        layout = read_rtt_layout(memory, control_block, channel)
+        self.control_block = control_block & 0xFFFFFFFF
+        self.channel = channel
+        self.size = layout.size
+        self.buffer_addr = layout.buffer_addr
+        self._link = link
+        self._started = False
+        try:
+            link.rtt_start(self.control_block)
+            self._started = True
+            self._wait_ready()
+        except Exception:
+            self.close()
+            raise
+
+    def _wait_ready(self) -> None:
+        # rtt_start 在后台异步发现控制块；状态先报告缓冲区数量，描述符稍后才可读。
+        deadline = time.monotonic() + self.START_TIMEOUT_S
+        last_error = None
+        while True:
+            try:
+                status = self._link.rtt_get_status()
+                if status.IsRunning and status.NumUpBuffers > self.channel:
+                    descriptor = self._link.rtt_get_buf_descriptor(self.channel, True)
+                    if descriptor.SizeOfBuffer == self.size:
+                        return
+                    if descriptor.SizeOfBuffer:
+                        raise RTTError(
+                            f"J-Link 原生 RTT 通道 {self.channel} 缓冲区大小 {descriptor.SizeOfBuffer} "
+                            f"与目标内存描述符 {self.size} 不一致。")
+            except RTTError:
+                raise
+            except Exception as exc:
+                last_error = exc
+            if time.monotonic() >= deadline:
+                detail = f"：{str(last_error) or type(last_error).__name__}" if last_error else ""
+                raise RTTError(
+                    f"J-Link 原生 RTT 启动超时，未发现上行通道 {self.channel} 的缓冲区{detail}。")
+            time.sleep(self.POLL_INTERVAL_S)
+
+    def read(self) -> bytes:
+        if not self._started:
+            raise RTTError("J-Link 原生 RTT 会话已关闭。")
+        try:
+            return bytes(self._link.rtt_read(self.channel, self.size))
+        except Exception as exc:
+            raise RTTError(
+                f"J-Link 原生 RTT 读取失败：{str(exc) or type(exc).__name__}") from exc
+
+    def close(self) -> None:
+        if not self._started:
+            return
+        self._started = False
+        # 清理失败不应覆盖采样线程原本的异常，会话关闭也会释放探针。
+        with suppress(Exception):
+            self._link.rtt_stop()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+
+def make_native_rtt_stream(session, control_block: int, channel: int):
+    """为 J-Link 创建原生 RTT 适配器，不可用或初始化失败时返回 None。"""
+    probe = getattr(session, "probe", None)
+    if probe is None:
+        return None
+    try:
+        device = _cortex_device(session)
+        if device is None:
+            return None
+        return JLinkNativeRTTStream(probe._link, device, control_block, channel)
+    except Exception:
+        return None
+
+
 def make_rtt_memory(session):
     """为 RTT 创建 J-Link 批量内存适配器，无法启用时返回 None 使用 pyOCD 路径。"""
     probe = getattr(session, "probe", None)
     if probe is None:
         return None
     try:
-        cores = getattr(session.target, "cores", None)
-        core = next(iter(cores.values())) if cores else None
-        device = getattr(core, "name", "") if core else ""
-        if not device.startswith("Cortex-M"):
+        device = _cortex_device(session)
+        if device is None:
             return None
         return JLinkBulkMemory(probe._link, device)
     except Exception:

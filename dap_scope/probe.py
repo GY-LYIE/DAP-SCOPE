@@ -322,6 +322,59 @@ def _make_hss_reader(session, channels, rate_hz):
     return _HSSReader(hss, period_us, timestamp_us, blocks, assignments, flags)
 
 
+def _reset_session(session, backend: str) -> str:
+    """复位当前会话的目标，返回实际生效的复位方式。"""
+    errors: list[str] = []
+    core = None
+    try:
+        from pyocd.core.target import Target
+
+        cores = getattr(session.target, "cores", None)
+        core = next(iter(cores.values())) if cores else None
+        if core is None:
+            raise RuntimeError("未找到目标内核")
+        # 通过 AIRCR.SYSRESETREQ 触发系统复位，不依赖 nRESET 接线；额外读一次
+        # DHCSR 确认复位后调试访问仍然可用。
+        core.reset(Target.ResetType.SYSRESETREQ)
+        core.read32(core.DHCSR)
+        return "AIRCR SYSRESETREQ"
+    except Exception as exc:
+        errors.append(f"AIRCR SYSRESETREQ：{str(exc) or type(exc).__name__}")
+
+    if backend == "cmsis-dap":
+        link = getattr(getattr(session, "probe", None), "_link", None)
+        protocol = getattr(link, "_protocol", None)
+        if link is not None and protocol is not None and hasattr(protocol, "reset_target"):
+            try:
+                # 先清空 pyOCD 的延迟传输队列，避免直接收发命令与待发数据交错。
+                link.flush()
+                protocol.reset_target()
+                time.sleep(0.1)
+                if core is not None:
+                    core.read32(core.DHCSR)
+                return "DAP_ResetTarget"
+            except Exception as exc:
+                errors.append(f"DAP_ResetTarget：{str(exc) or type(exc).__name__}")
+
+    try:
+        probe = getattr(session, "probe", None)
+        if probe is None:
+            raise RuntimeError("探针不可用")
+        probe.reset()
+        return "nRESET"
+    except Exception as exc:
+        errors.append(f"nRESET：{str(exc) or type(exc).__name__}")
+
+    raise RuntimeError("；".join(errors))
+
+
+def reset_target(selected: ProbeInfo, clock_hz: int) -> str:
+    """打开一次会话并复位目标；供界面「复位」按钮在后台线程调用。"""
+    with probe_session(selected, clock_hz) as session:
+        session.open()
+        return _reset_session(session, selected.backend)
+
+
 @contextmanager
 def open_sampler(probe_info: ProbeInfo, clock_hz: int, channels: tuple[Channel, ...], rate_hz: int | None,
                  rtt: RTTConfig | None = None):
@@ -329,14 +382,26 @@ def open_sampler(probe_info: ProbeInfo, clock_hz: int, channels: tuple[Channel, 
     with probe_session(probe_info, clock_hz) as session:
         session.open()
         if rtt is not None:
-            # J-Link 优先走 DLL 批量内存接口；无法启用时退回 pyOCD 的 SWD 内存访问路径。
-            target = session.target
             if probe_info.backend == "jlink":
-                from .jlink import make_rtt_memory
+                from .jlink import make_native_rtt_stream, make_rtt_memory
 
-                bulk = make_rtt_memory(session)
-                if bulk is not None:
-                    target = bulk
+                # J-Link 优先使用 DLL 原生 RTT 终端；仅在初始化失败时回退。
+                # 运行中异常直接上报，不在两套读取路径之间切换以免 RdOff 和帧对齐错位。
+                native = make_native_rtt_stream(session, rtt.address, rtt.channel)
+                if native is not None:
+                    try:
+                        reader = RTTReader(native, channels)
+                        yield reader.run
+                    finally:
+                        native.close()
+                    return
+            else:
+                from .cmsis_dap import make_rtt_memory
+            # 两类探针都优先走各自的批量内存接口；无法启用时退回 pyOCD 的 SWD 内存访问路径。
+            target = session.target
+            bulk = make_rtt_memory(session)
+            if bulk is not None:
+                target = bulk
             reader = RTTReader(RTTStream(target, rtt.address, rtt.channel), channels)
             yield reader.run
             return

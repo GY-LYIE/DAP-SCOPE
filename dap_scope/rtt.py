@@ -1,6 +1,7 @@
 import struct
 import time
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from .acquisition import Channel, FORMATS, Sample
 
@@ -8,12 +9,6 @@ from .acquisition import Channel, FORMATS, Sample
 RTT_ID = b"SEGGER RTT"
 RTT_HEADER_SIZE = 24  # 16 字节标识 + 上行/下行通道数量各 4 字节。
 RTT_DESCRIPTOR_SIZE = 24  # 名称、缓冲区地址、大小、WrOff、RdOff、Flags 各 4 字节。
-# 高速 RTT 读取按缓冲区约 40% 分批，摊薄每次读取的偏移读和 RdOff 写回开销。
-RTT_BATCH_FRACTION = 0.4
-RTT_BATCH_MAX_BYTES = 4096
-RTT_PACING_MIN_BPS = 20_000
-RTT_PACING_MIN_BUFFER = 4096
-RTT_BATCH_WAIT_MAX_S = 0.010
 
 
 @dataclass(frozen=True)
@@ -37,30 +32,45 @@ def _read_bytes(target, address: int, size: int, description: str) -> bytes:
     return data
 
 
+class RTTBufferLayout(NamedTuple):
+    descriptor_addr: int
+    buffer_addr: int
+    size: int
+
+
+def read_rtt_layout(target, control_block: int, channel: int) -> RTTBufferLayout:
+    """读取并校验 SEGGER RTT 控制块及指定上行通道描述符。"""
+    header = _read_bytes(target, control_block, RTT_HEADER_SIZE, "读取 RTT 控制块")
+    if not header[:16].startswith(RTT_ID):
+        raise RTTError(
+            f"地址 0x{control_block:08X} 不是 SEGGER RTT 控制块（缺少 \"SEGGER RTT\" 标识）。")
+    max_up, _max_down = struct.unpack_from("<ii", header, 16)
+    if not 0 <= max_up <= 32:
+        raise RTTError(f"RTT 控制块声明了无效的上行通道数量：{max_up}。")
+    if not 0 <= channel < max_up:
+        raise RTTError(f"RTT 上行通道 {channel} 不存在（控制块声明 {max_up} 个上行通道）。")
+    descriptor_addr = control_block + RTT_HEADER_SIZE + channel * RTT_DESCRIPTOR_SIZE
+    descriptor = _read_bytes(target, descriptor_addr, RTT_DESCRIPTOR_SIZE,
+                             f"读取 RTT 上行通道 {channel} 描述符")
+    _name, buffer_addr, size, wr, rd, _flags = struct.unpack("<6I", descriptor)
+    if size == 0 or buffer_addr == 0:
+        raise RTTError(f"RTT 上行通道 {channel} 尚未初始化（缓冲区地址或大小为 0）。")
+    if wr >= size or rd >= size:
+        raise RTTError(f"RTT 上行通道 {channel} 的读写偏移无效（大小 {size}，WrOff={wr}，RdOff={rd}）。")
+    return RTTBufferLayout(descriptor_addr, buffer_addr, size)
+
+
 class RTTStream:
     """通过目标内存访问读取 SEGGER RTT 上行缓冲区，适用于 CMSIS-DAP 和 J-Link。"""
 
     def __init__(self, target, control_block: int, channel: int):
+        layout = read_rtt_layout(target, control_block, channel)
         self._target = target
         self.control_block = control_block
         self.channel = channel
-        header = _read_bytes(target, control_block, RTT_HEADER_SIZE, "读取 RTT 控制块")
-        if not header[:16].startswith(RTT_ID):
-            raise RTTError(
-                f"地址 0x{control_block:08X} 不是 SEGGER RTT 控制块（缺少 \"SEGGER RTT\" 标识）。")
-        max_up, _max_down = struct.unpack_from("<ii", header, 16)
-        if not 0 <= max_up <= 32:
-            raise RTTError(f"RTT 控制块声明了无效的上行通道数量：{max_up}。")
-        if not 0 <= channel < max_up:
-            raise RTTError(f"RTT 上行通道 {channel} 不存在（控制块声明 {max_up} 个上行通道）。")
-        self._descriptor_addr = control_block + RTT_HEADER_SIZE + channel * RTT_DESCRIPTOR_SIZE
-        descriptor = _read_bytes(target, self._descriptor_addr, RTT_DESCRIPTOR_SIZE,
-                                 f"读取 RTT 上行通道 {channel} 描述符")
-        _name, self.buffer_addr, self.size, wr, rd, _flags = struct.unpack("<6I", descriptor)
-        if self.size == 0 or self.buffer_addr == 0:
-            raise RTTError(f"RTT 上行通道 {channel} 尚未初始化（缓冲区地址或大小为 0）。")
-        if wr >= self.size or rd >= self.size:
-            raise RTTError(f"RTT 上行通道 {channel} 的读写偏移无效（大小 {self.size}，WrOff={wr}，RdOff={rd}）。")
+        self._descriptor_addr = layout.descriptor_addr
+        self.buffer_addr = layout.buffer_addr
+        self.size = layout.size
 
     def read(self) -> bytes:
         # 先读取描述符中的 WrOff/RdOff，复制可读区间，再推进 RdOff。
@@ -109,19 +119,13 @@ class RTTReader:
         paused_at = None
         pending = bytearray()
         frame_size = self._frame.size
-        batch_target = max(frame_size, min(RTT_BATCH_MAX_BYTES,
-                                            int(self.stream.size * RTT_BATCH_FRACTION)))
         sequence = 0
         base_us = None
         last_abs_us = 0
-        rate_bps = 0.0
-        last_snapshot_ns = None
         while not stop.is_set():
             if pause is not None and pause.is_set():
                 if paused_at is None:
                     paused_at = time.perf_counter_ns()
-                    last_snapshot_ns = None
-                    rate_bps = 0.0
                     flush = getattr(sink, "flush", None)
                     if callable(flush):
                         try:
@@ -141,8 +145,6 @@ class RTTReader:
             if paused_at is not None:
                 paused_total_ns += time.perf_counter_ns() - paused_at
                 paused_at = None
-                last_snapshot_ns = None
-                rate_bps = 0.0
             started = time.perf_counter_ns()
             data = self.stream.read()
             ended = time.perf_counter_ns()
@@ -150,12 +152,6 @@ class RTTReader:
                 # Windows 的 Event.wait 受系统定时器粒度影响（约 15 ms），此处用高分辨率 sleep 轮询。
                 time.sleep(0.001)
                 continue
-            if last_snapshot_ns is not None:
-                # 本次读到的数据产生于上次采样 WrOff 至本次采样 WrOff 之间。
-                elapsed_s = max(1, started - last_snapshot_ns) / 1_000_000_000
-                sample_bps = len(data) / elapsed_s
-                rate_bps = sample_bps if rate_bps == 0.0 else rate_bps * 0.5 + sample_bps * 0.5
-            last_snapshot_ns = started
             pending.extend(data)
             count = len(pending) // frame_size
             if not count:
@@ -179,22 +175,3 @@ class RTTReader:
                 sink.append(Sample(sequence, times[index] - base_us, read_us, 0, values))
                 sequence += 1
             last_abs_us = times[-1]
-            if (self.stream.size >= RTT_PACING_MIN_BUFFER
-                    and rate_bps >= RTT_PACING_MIN_BPS
-                    and len(data) < batch_target and batch_target > frame_size):
-                # 读出期间目标仍在写入，这部分已计入下一批可用字节。
-                produced_s = (ended - started) / 1_000_000_000
-                wait_s = batch_target / rate_bps - produced_s
-                if wait_s > 0:
-                    self._wait_batch(min(wait_s, RTT_BATCH_WAIT_MAX_S), stop, pause)
-
-    @staticmethod
-    def _wait_batch(seconds: float, stop, pause) -> None:
-        deadline = time.perf_counter_ns() + int(seconds * 1_000_000_000)
-        while not stop.is_set():
-            if pause is not None and pause.is_set():
-                return
-            remaining_ns = deadline - time.perf_counter_ns()
-            if remaining_ns <= 0:
-                return
-            time.sleep(min(0.001, remaining_ns / 1_000_000_000))

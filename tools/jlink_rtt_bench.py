@@ -1,8 +1,8 @@
-"""J-Link 批量内存读取与 RTT 流吞吐自测脚本。
+"""J-Link 批量内存读取、原生 RTT 终端与批量内存 RTT 流吞吐自测脚本。
 
 用法示例：
     python tools/jlink_rtt_bench.py --clock-mhz 20
-    python tools/jlink_rtt_bench.py --clock-mhz 20 --rtt-address 0x20000A80 --frame-bytes 12
+    python tools/jlink_rtt_bench.py --clock-mhz 20 --rtt-address 0x200023AC --frame-bytes 28
 """
 
 import argparse
@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from dap_scope.jlink import JLinkBulkMemory, NativeJLinkProbe  # noqa: E402
+from dap_scope.jlink import JLinkBulkMemory, JLinkNativeRTTStream, NativeJLinkProbe  # noqa: E402
 from dap_scope.probe import ProbeInfo, probe_session  # noqa: E402
 from dap_scope.rtt import RTTStream  # noqa: E402
 
@@ -25,6 +25,26 @@ def _bench_read(read, size: int, reps: int) -> tuple[float, float]:
         read()
     elapsed_ms = (time.perf_counter() - start) * 1000 / reps
     return elapsed_ms, size / elapsed_ms  # kB/s，按 1000 字节计
+
+
+def _bench_rtt(label: str, stream, frame_bytes: int, seconds: float) -> None:
+    total_bytes = 0
+    total_frames = 0
+    reads = 0
+    started = time.perf_counter()
+    finish = started + seconds
+    while time.perf_counter() < finish:
+        data = stream.read()
+        reads += 1
+        if data:
+            total_bytes += len(data)
+            total_frames += len(data) // frame_bytes
+        else:
+            time.sleep(0.0005)
+    elapsed = max(1e-9, time.perf_counter() - started)
+    print(f"  {label}（{elapsed:.2f} s）：{total_bytes / elapsed / 1000:.1f} kB/s，"
+          f"{total_frames / elapsed:.0f} 帧/s（帧长 {frame_bytes} B），"
+          f"轮询 {reads / elapsed:.0f} 次/s")
 
 
 def main() -> int:
@@ -77,25 +97,23 @@ def main() -> int:
                 print(f"  {size:5d} B：读取失败（{exc}）")
 
         if args.rtt_address is not None:
-            stream = RTTStream(memory, args.rtt_address, args.channel)
             frame_bytes = max(1, args.frame_bytes)
-            total_bytes = 0
-            total_frames = 0
-            reads = 0
-            started = time.perf_counter()
-            finish = started + args.seconds
-            while time.perf_counter() < finish:
-                data = stream.read()
-                reads += 1
-                if data:
-                    total_bytes += len(data)
-                    total_frames += len(data) // frame_bytes
-                else:
-                    time.sleep(0.0005)
-            elapsed = max(1e-9, time.perf_counter() - started)
-            print(f"RTT 流读取（{elapsed:.2f} s）：{total_bytes / elapsed / 1000:.1f} kB/s，"
-                  f"{total_frames / elapsed:.0f} 帧/s（帧长 {frame_bytes} B），"
-                  f"轮询 {reads / elapsed:.0f} 次/s")
+            print("RTT 上行吞吐：")
+            try:
+                native = JLinkNativeRTTStream(link, device or None, args.rtt_address, args.channel)
+            except Exception as exc:
+                print(f"  原生 RTT 终端启动失败：{exc}")
+            else:
+                try:
+                    _bench_rtt("原生 RTT 终端", native, frame_bytes, args.seconds)
+                finally:
+                    native.close()
+            try:
+                stream = RTTStream(memory, args.rtt_address, args.channel)
+            except Exception as exc:
+                print(f"  批量内存 RTT 流启动失败：{exc}")
+            else:
+                _bench_rtt("批量内存 RTT 流", stream, frame_bytes, args.seconds)
     return 0
 
 
