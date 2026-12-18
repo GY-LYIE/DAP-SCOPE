@@ -245,15 +245,46 @@ def load_rtt_settings(path: Path) -> RTTSettings:
     return RTTSettings(enabled, address, channel, fields)
 
 
+def load_channel_scales(path: Path) -> dict[str, dict[str, tuple[float, float]]]:
+    # 每通道显示缩放按模式与通道名保存；只接受有限数值。
+    result = {"variable": {}, "rtt": {}}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return result
+    if not isinstance(raw, dict) or not isinstance(raw.get("channel_scales"), dict):
+        return result
+    for mode in ("variable", "rtt"):
+        mapping = raw["channel_scales"].get(mode)
+        if not isinstance(mapping, dict):
+            continue
+        for name, pair in mapping.items():
+            if not isinstance(name, str) or not name or not isinstance(pair, (list, tuple)):
+                continue
+            if len(pair) != 2 or any(isinstance(item, bool) for item in pair):
+                continue
+            try:
+                gain, offset = float(pair[0]), float(pair[1])
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(gain) and math.isfinite(offset)):
+                continue
+            if gain != 1.0 or offset != 0.0:
+                result[mode][name] = (gain, offset)
+    return result
+
+
 def save_settings(path: Path, channels: list[Channel], firmware: Path | None,
                   rtt: RTTSettings | None = None, firmware_stamp: FirmwareStamp | None = None,
                   theme: str | None = None, skip_delete_confirm: bool | None = None,
                   buffer_rows: int | None = None, swd_clock_mhz: str | None = None,
                   archive_overflow: bool | None = None, *,
-                  history_last_file=_UNSET, history_timebase_us=_UNSET):
+                  history_last_file=_UNSET, history_timebase_us=_UNSET,
+                  channel_scales=_UNSET):
     # 同目录临时文件写完后再替换，写入失败时保留上一次完整的配置。
     previous = None
-    if history_last_file is _UNSET or history_timebase_us is _UNSET:
+    if (history_last_file is _UNSET or history_timebase_us is _UNSET
+            or channel_scales is _UNSET):
         # 其他设置保存时未显式提供历史页字段，保留已保存的值。
         try:
             previous = json.loads(path.read_text(encoding="utf-8"))
@@ -298,6 +329,34 @@ def save_settings(path: Path, channels: list[Channel], firmware: Path | None,
                     data["history_timebase_us"] = saved_timebase
             elif type(history_timebase_us) is int and history_timebase_us > 0:
                 data["history_timebase_us"] = history_timebase_us
+            if channel_scales is _UNSET:
+                saved_scales = previous.get("channel_scales") if isinstance(previous, dict) else None
+                if isinstance(saved_scales, dict):
+                    data["channel_scales"] = saved_scales
+            elif isinstance(channel_scales, dict):
+                encoded = {}
+                for mode in ("variable", "rtt"):
+                    mapping = channel_scales.get(mode)
+                    if not isinstance(mapping, dict):
+                        continue
+                    kept = {}
+                    for name, pair in mapping.items():
+                        if not isinstance(name, str) or not name:
+                            continue
+                        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                            continue
+                        try:
+                            gain, offset = float(pair[0]), float(pair[1])
+                        except (TypeError, ValueError):
+                            continue
+                        if not (math.isfinite(gain) and math.isfinite(offset)):
+                            continue
+                        if gain != 1.0 or offset != 0.0:
+                            kept[name] = [gain, offset]
+                    if kept:
+                        encoded[mode] = kept
+                if encoded:
+                    data["channel_scales"] = encoded
             json.dump(data, pending, ensure_ascii=False, indent=2)
             pending.write("\n")
         pending_path.replace(path)

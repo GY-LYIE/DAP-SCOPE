@@ -118,6 +118,23 @@ class TimelineHelperTests(unittest.TestCase):
                                         46, 520, x_scale, y_scale))
             self.assertEqual(actual, expected, msg=f"points={points}")
 
+    def test_curve_coords_applies_channel_scale_and_offset(self):
+        points = [(0, -1.0), (1, 0.5), (2, 4.0), (3, 1.0), (4, -3.0)]
+        scaled_points = [(t, value * 2.5 + 4.0) for t, value in points]
+        for start, end in ((0, 4), (0.5, 3.2), (-1, 5)):
+            expected = reference_coords(scaled_points, start, end, 0.0, 10.0,
+                                        20, 120, 30.0, 10.0)
+            actual = list(_curve_coords(points, start, end, 0.0, 10.0,
+                                        20, 120, 30.0, 10.0, 2.5, 4.0))
+            self.assertEqual(actual, expected)
+        # 单点缩放后按变换值判断是否在纵轴范围内。
+        self.assertEqual(
+            list(_curve_coords([(5, 2.0)], 0, 10, 0.0, 5.0, 0, 10, 1.0, 1.0, 2.0, 0.0)),
+            [[5, 6]])
+        self.assertEqual(
+            list(_curve_coords([(5, 2.0)], 0, 10, 0.0, 5.0, 0, 10, 1.0, 1.0, 3.0, 0.0)),
+            [])
+
     def test_display_and_scale_helpers(self):
         self.assertEqual(display_value(None), "—")
         self.assertEqual(display_value(1.23456789, 4), "1.235")
@@ -188,6 +205,16 @@ class TimelineTkTests(unittest.TestCase):
             timeline.draw()
             root.update()
             self.assertIsNotNone(timeline.selected)
+
+            # 每通道显示缩放：只保存非恒等变换，恢复默认后清空。
+            timeline.set_scales({0: (2.0, 10.0)})
+            self.assertEqual(timeline.scales, {0: (2.0, 10.0)})
+            timeline.fit_x(50_000)
+            timeline.draw()
+            root.update()
+            self.assertEqual(timeline.scales, {0: (2.0, 10.0)})
+            timeline.set_scales({0: (1.0, 0.0)})
+            self.assertEqual(timeline.scales, {})
         finally:
             root.destroy()
 

@@ -108,16 +108,21 @@ def _same_point(a, b):
 
 
 def _curve_coords(points, start_us, end_us, lower, upper,
-                  left, bottom, x_scale, y_scale):
+                  left, bottom, x_scale, y_scale,
+                  value_scale=1.0, value_offset=0.0):
     # 把一条折线裁剪到视窗并直接换算为整数像素坐标；全部在视窗内时走无裁剪快路径，
-    # 只有跨越视窗边界的线段才调用 Liang-Barsky。
+    # 只有跨越视窗边界的线段才调用 Liang-Barsky。通道缩放直接内联到 y 坐标变换，
+    # 避免为每条曲线额外生成缩放后的点列表。
     count = len(points)
     if count == 0:
         return
     round_ = round
+    scaled = value_scale != 1.0 or value_offset != 0.0
 
     if count == 1:
         instant, value = points[0]
+        if scaled:
+            value = value * value_scale + value_offset
         if start_us <= instant <= end_us and lower <= value <= upper:
             yield [round_(left + (instant - start_us) * x_scale),
                    round_(bottom - (value - lower) * y_scale)]
@@ -127,9 +132,13 @@ def _curve_coords(points, start_us, end_us, lower, upper,
     last_float = None
     last_x = last_y = previous_y = None
     x0, y0 = points[0]
+    if scaled:
+        y0 = y0 * value_scale + value_offset
     inside_previous = start_us <= x0 <= end_us and lower <= y0 <= upper
     for point in points[1:]:
         x1, y1 = point
+        if scaled:
+            y1 = y1 * value_scale + value_offset
         inside = start_us <= x1 <= end_us and lower <= y1 <= upper
         if inside_previous and inside:
             if not active:
@@ -148,7 +157,7 @@ def _curve_coords(points, start_us, end_us, lower, upper,
                 coords.append(x)
                 coords.append(y)
                 previous_y, last_x, last_y = last_y, x, y
-            last_float = point
+            last_float = (x1, y1) if scaled else point
         else:
             clipped = _clip_segment(x0, y0, x1, y1, start_us, end_us, lower, upper)
             if clipped is None:
@@ -198,6 +207,7 @@ class Timeline(tk.Canvas):
         self.capture: Capture | ColumnarCapture | None = None
         self.channels = ()
         self.hidden: frozenset[int] = frozenset()  # 隐藏的通道仍保留在样本表中。
+        self.scales: dict[int, tuple[float, float]] = {}  # 每通道显示变换：(增益, 偏移)。
         self.selected: Sample | None = None
         self.follow = True
         self.timebase_us = DEFAULT_TIMEBASE_US
@@ -270,6 +280,38 @@ class Timeline(tk.Canvas):
         if hidden != self.hidden:
             self.hidden = hidden
             self.changed()
+
+    def set_scales(self, scales):
+        # 只保存非恒等变换，全部为默认时走原有的原始值快路径。
+        normalized = {}
+        for index, pair in (scales.items() if hasattr(scales, "items") else enumerate(scales)):
+            try:
+                gain, offset = float(pair[0]), float(pair[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if not (math.isfinite(gain) and math.isfinite(offset)):
+                continue
+            if gain != 1.0 or offset != 0.0:
+                normalized[int(index)] = (gain, offset)
+        if normalized != self.scales:
+            self.scales = normalized
+            # 缩放改变显示坐标系，重新按当前窗口自动适应纵轴。
+            self.y_view = None
+            self._auto_extents = None
+            self._drawn = None
+            self.changed()
+
+    def _scaled_value(self, index, value):
+        if value is None:
+            return None
+        gain, offset = self.scales.get(index, (1.0, 0.0))
+        if gain == 1.0 and offset == 0.0:
+            return value
+        try:
+            scaled = value * gain + offset
+        except (TypeError, ValueError):
+            return None
+        return scaled if math.isfinite(scaled) else None
 
     def fit_x(self, timebase_us=None):
         bounds = self.capture.bounds() if self.capture else None
@@ -475,7 +517,7 @@ class Timeline(tk.Canvas):
         visible_end = min(bounds[1], end) if bounds else None
         channels = capture.channels if capture else self.channels
         state = (width, height, visible_end, id(capture), channels, self.start, self.span,
-                 self.timebase_us, self.y_view, self.hidden)
+                 self.timebase_us, self.y_view, self.hidden, tuple(sorted(self.scales.items())))
         if state == self._drawn:
             # 只有鼠标在移动时单独更新读数，免去重画坐标和波形。
             self._draw_cursor()
@@ -496,21 +538,30 @@ class Timeline(tk.Canvas):
             column_us = max(1, math.ceil(self.span / (width // 4)))
             curves, data_low, data_high = self._waveform.curves(
                 capture, self.start, min(last, end), column_us)
-            if self.hidden:
+            transformed = any(
+                self.scales.get(index, (1.0, 0.0)) != (1.0, 0.0)
+                for index in range(len(curves)))
+            if self.hidden or transformed:
                 for index, curve in enumerate(curves):
                     if index in self.hidden:
                         continue
+                    gain, offset = self.scales.get(index, (1.0, 0.0))
+                    scale_values = gain != 1.0 or offset != 0.0
                     for segment in curve:
                         for instant, value in segment:
                             # 视窗外的相邻样本只用于连接线段，不参与纵轴自动量程。
                             if not self.start <= instant <= end:
                                 continue
+                            if scale_values:
+                                value = value * gain + offset
+                                if not math.isfinite(value):
+                                    continue
                             if value < low:
                                 low = value
                             if value > high:
                                 high = value
             else:
-                # Waveform 已算出所有可见通道的极值，隐藏通道集合为空时无需再遍历一遍点。
+                # Waveform 已算出所有可见通道的极值，无缩放且隐藏集合为空时无需再遍历点。
                 low, high = data_low, data_high
         axis_line = self._axis_font.metrics("linespace")
         bottom = height - axis_line - 11
@@ -604,11 +655,12 @@ class Timeline(tk.Canvas):
             if index in self.hidden:
                 continue
             color = COLORS[index % len(COLORS)]
+            gain, offset = self.scales.get(index, (1.0, 0.0))
             slot = 0
             for segment in curve:
                 for coords in _curve_coords(
                         segment, self.start, end, y_min, y_max,
-                        left, bottom, x_scale, y_scale):
+                        left, bottom, x_scale, y_scale, gain, offset):
                     if len(coords) > 2:
                         self._paint(("wave", index, slot), "line", "waves", *coords,
                                     fill=color, width=1)
@@ -640,7 +692,8 @@ class Timeline(tk.Canvas):
         shown = pinned if pinned and start <= pinned.time_us <= end else None
         row = hovered or shown
         limits = self.y_view or self._auto_y
-        key = ((row, pinned, hovered, self._plot_x, self._plot_y, self._plot_time, limits, self.hidden)
+        key = ((row, pinned, hovered, self._plot_x, self._plot_y, self._plot_time,
+                limits, self.hidden, tuple(sorted(self.scales.items())))
                if row and self._plot_y else None)
         if key == self._cursor_key:
             return
@@ -667,14 +720,16 @@ class Timeline(tk.Canvas):
         if shown:
             # 固定游标用深色双像素线，悬停时保留位置供时间差对照。
             fixed_x = left + (shown.time_us - start) * pixels_per_us
-            paint("pinned", "line", fixed_x, top, fixed_x, bottom, fill=self.theme.cursor_pinned, width=2)
+            paint("pinned", "line", fixed_x, top, fixed_x, bottom,
+                  fill=self.theme.cursor_pinned, width=2)
         if hovered and hovered is not shown:
             paint("hover", "line", x, top, x, bottom, fill=self.theme.muted)
         stamp = short_time(row.time_us)
         if pinned is not None and hovered is not None:
             diff = hovered.time_us - pinned.time_us
             stamp = f"{stamp}  ·  Δt {short_time(diff, signed=True)}"
-        values = [display_value(value, precision=9) for value in row.values]
+        scaled_values = [self._scaled_value(index, value) for index, value in enumerate(row.values)]
+        values = [display_value(value, precision=9) for value in scaled_values]
         font = self._axis_font
         height = font.metrics("linespace") + 2
         # 时间差标签单独取宽，避免悬停数值框被较长的时间标签撑宽。
@@ -690,15 +745,16 @@ class Timeline(tk.Canvas):
                            top + height / 2 + 3, height, stamp, self.theme.muted)
 
         marks = []
-        for index, value in enumerate(row.values):
+        for index, value in enumerate(scaled_values):
             if index in self.hidden:
                 continue
-            y = None if value is None or not math.isfinite(value) or not low <= value <= high else (
+            usable = value is not None and math.isfinite(value)
+            y = None if not usable or not low <= value <= high else (
                 bottom - (value - low) * (bottom - top) / (high - low))
             # 手动缩放后仍显示超出纵轴范围的数值，实际落点只在图内绘制。
             wanted = y
             if wanted is None:
-                wanted = top if value is not None and value > high else bottom
+                wanted = top if usable and value > high else bottom
             marks.append((wanted, index, y))
         marks.sort()
         # 量程相近时标签按纵向顺序让位，避免多路零值或重合波形盖住彼此。
