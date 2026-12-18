@@ -1,6 +1,6 @@
 # DAP Scope
 
-Updated 2026-12-17
+Updated 2026-12-18
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
@@ -15,7 +15,7 @@ DAP Scope is a Windows desktop application for observing Cortex-M memory variabl
 
 *UI preview with generated demo samples; see [multi-channel high-speed sampling](docs/多通道高速采样.md) for the reading scheme and hardware measurements.*
 
-The UI is built with Tkinter, defaults to a light-blue-and-white palette, and can switch to the classic navy/teal theme. All channels share one time axis and one value axis, and the waveform and sample table share a single sample cursor.
+The UI is built with Tkinter, defaults to a light-blue-and-white palette, and can switch to the classic navy/teal theme. All channels share one time axis and one value axis, with A/B dual cursors, per-channel display scaling, and a single-shot edge trigger; cursor A stays synchronized with the sample table.
 
 ## Features
 
@@ -23,12 +23,13 @@ The UI is built with Tkinter, defaults to a light-blue-and-white palette, and ca
 - CMSIS-DAP (DAP-Link) and native J-Link probes; J-Link prefers probe-side High-Speed Sampling (HSS) and falls back to host-polled reads when unavailable.
 - SEGGER RTT reading (J-Link prefers the native DLL RTT terminal and falls back to DLL bulk memory; CMSIS-DAP uses a direct bulk-memory layer; otherwise falls back to pyOCD memory access) with a separate RTT frame-field list (name, type, order) configured independently from variable-sampling channels; **Match Fields** can derive it automatically from a packed scalar struct in the firmware ELF/AXF. Chunked J-Link native RTT backlogs are coalesced into one batch before timestamps are assigned. RTT parsing runs in a background thread and transfers columnar batches across processes, so host processing stays off the synchronous read loop; live waveform drawing runs at 60 fps. Variable import from a matching ELF/AXF file is also supported.
 - Configurable SWD clock request from **0.05 MHz to 20 MHz** (default 10 MHz); the selected step is saved and restored on the next launch. J-Link probes expose actual speed steps (1 MHz and above, or lower only if the probe's maximum is below 1 MHz) as a read-only dropdown, while CMSIS-DAP shows common 1–20 MHz steps.
-- Shared timeline with zoom/pan, follow-latest, independent time/value axis fitting, and two-way table navigation; at high zoom it connects neighboring samples beyond the viewport edges and clips to the plot area so curves remain continuous. Dense curves are clipped and mapped to pixel coordinates in a single pass with a fast path for points inside the viewport, keeping 60 fps drawing responsive on maximized multi-channel captures.
+- Shared timeline with zoom/pan, follow-latest, independent time/value axis fitting, and two-way table navigation; click to pin cursor A and **Ctrl+click** to pin cursor B, showing A/B times, Δt, and per-channel Δv (hover still previews the nearest sample); right-click the plot to remove cursor A, cursor B, or both. Each channel row's **Scale** button sets display gain and offset (`displayed = raw × gain + offset`), affecting only waveforms, the value axis, and cursor readouts while the sample table and CSV keep raw values; scales persist per sampling mode and channel name in `.dap-scope.json`. At high zoom the timeline connects neighboring samples beyond the viewport edges and clips to the plot area so curves remain continuous. Dense curves are clipped and mapped to pixel coordinates in a single pass with a fast path for points inside the viewport, and channel scaling is folded into that transform, keeping 60 fps drawing responsive on maximized multi-channel captures.
 - Device Details shows probe, target, CPU, and measured sampling performance; Curve Redraw lists history CSVs by creation time, filters by filename, uses a monospace font so `SWD-`/`RTT-` prefixes align column by column, loads them in the background into a low-memory columnar store, and supports inline rename (`F2` or double-click), Ctrl-click multi-selection with batch delete (`Delete`, `Ctrl+A`), CSV import, and remembering the last opened file and timebase.
 - Pause/resume sampling; paused time is excluded from the timeline and does not count as missed samples.
+- A **Trigger** button in the timeline toolbar configures a single-channel edge trigger (rising/falling edge plus threshold): single-shot, it automatically stops sampling when the condition is met and selects the trigger sample, keeping buffered data from before and after the trigger; the configuration is saved in `.dap-scope.json`.
 - A **Reset** button to the left of **Fit X** in the timeline toolbar resets the target via software `AIRCR.SYSRESETREQ` without requiring the nRESET wire (CMSIS-DAP falls back to `DAP_ResetTarget`, then the nRESET pin); clicking it during sampling stops the current capture first.
 - The live sample ring buffer keeps 200k rows by default and can be set to 50k–1000k rows under **Settings → Sample Buffer**; rows are stored in columnar arrays to reduce memory, and once full the oldest rows are dropped while sampling continues. With **Overflow Archive** checked in the sample panel header, evicted rows are queued to a background writer thread (bounded queue) and appended to a CSV in `captures/` instead; unwritten rows are flushed on pause or stop, and the file is closed on stop.
-- CSV saving (UTF-8 with BOM); variable channels, RTT frame fields, firmware, and theme settings persist separately in `.dap-scope.json` (legacy shared channels migrate into RTT frame fields).
+- CSV saving (UTF-8 with BOM); variable channels, RTT frame fields, firmware, theme, trigger settings (`trigger`), and per-channel scales (`channel_scales`) persist in `.dap-scope.json` (legacy shared channels migrate into RTT frame fields).
 
 ## Requirements
 
@@ -55,14 +56,14 @@ Regression tests use the standard-library `unittest` runner and need no probe or
 .\.venv\Scripts\python.exe -m unittest discover -s tests -t . -v
 ```
 
-They cover the columnar capture ring buffer and column batches, CSV export/load, waveform bucketing and boundary samples, timeline clipping and pixel mapping, RTT layout/parsing/drain merging, the sampling process protocol, settings persistence, and a basic Tk draw smoke test. GitHub Actions runs the same command on Windows.
+They cover the columnar capture ring buffer and column batches, CSV export/load, waveform bucketing and boundary samples, timeline clipping, per-channel scaling, and dual cursors, RTT layout/parsing/drain merging, the sampling process protocol and edge trigger, settings persistence, and a basic Tk draw smoke test. GitHub Actions runs the same command on Windows.
 
 ## Quick Start
 
 1. **Connect and select a probe.** Wire SWD and click **Scan**; a single probe is selected automatically, or choose one from the list.
 2. **Add variables.** Click **Add Variables**, choose the matching ELF/AXF file, and pick up to 10 variables.
 3. **Configure sampling.** In Sampling Settings choose variable sampling or **RTT Read**, set the rate and SWD clock or RTT parameters, then click **Start**. In RTT mode the left **RTT Frame Fields** list is configured independently (**Match Fields** derives it from a packed firmware struct, **Add Field** adds manually, and **Edit** moves up/down or removes fields; **Select Firmware** is only needed for automatic `_SEGGER_RTT` lookup). While active, the left button is **Stop** and the right button toggles **Pause**/**Continue**. The **Reset** button to the left of **Fit X** in the timeline toolbar resets the target chip directly when idle; when clicked during sampling or while paused it stops the current capture first, and sampling can be restarted after reset completes.
-4. **Inspect and save.** Hover or click waveforms to use the cursor and click table rows to sync; **Save** writes in the background to `captures/` using the default name `SWD-<time>.csv` or `RTT-<time>.csv` depending on the sampling source, or use **Save As**. Saving shows a progress message without blocking the UI.
+4. **Inspect and save.** Hover or click waveforms for cursor readouts; click to pin cursor A, **Ctrl+click** to pin cursor B, right-click the plot to remove cursors, and click table rows to sync cursor A; set per-channel gain/offset with each channel's **Scale** button, and configure the single-shot edge trigger with the toolbar **Trigger** button. **Save** writes in the background to `captures/` using the default name `SWD-<time>.csv` or `RTT-<time>.csv` depending on the sampling source, or use **Save As**. Saving shows a progress message without blocking the UI.
 5. **Redraw history.** Open the **Curve Redraw** tab; the History Data list is sorted by creation time and can be filtered by filename from the search box below it. Click an item to show the visible range first while the rest loads silently in the background (the metrics row shows a loading status and the UI stays responsive). Ctrl-click selects multiple files, `Ctrl+A` selects all, and `Delete` deletes selected files; double-click or press `F2` to rename inline (Enter or focus loss saves, `Esc` cancels). **Import CSV** loads external files. Curves are adaptively thinned to screen resolution (keeping each column's first/last values and extrema) and gain detail as you zoom in, down to drawing every sample. The last opened history file and timebase are restored on the next launch.
 
 ## Documentation
