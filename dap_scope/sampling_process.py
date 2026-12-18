@@ -28,6 +28,10 @@ class _BatchSink:
         if len(self._rows) >= self._batch_size or sample.time_us - self._rows[0].time_us >= BATCH_INTERVAL_US:
             self.flush(wait=False)
 
+    def append_columns(self, sequences, times, read_us, missed, columns):
+        # RTT 解析线程已按行数/时间跨度封批，直接以紧凑字节元组跨进程传输。
+        self._outbox.put_nowait(("columns", (sequences, times, read_us, missed, columns)))
+
     def flush(self, *, wait):
         if self._rows:
             message = ("rows", tuple(self._rows))
@@ -52,6 +56,17 @@ def _raise_windows_sampling_priority():
     kernel.SetThreadPriority(kernel.GetCurrentThread(), 1)  # THREAD_PRIORITY_ABOVE_NORMAL
 
 
+def _raise_windows_thread_priority():
+    # 主进程接收线程只提升线程优先级，不改 Tk 主线程和整个进程的优先级。
+    try:
+        kernel = ctypes.WinDLL("kernel32")
+    except OSError:
+        return
+    kernel.GetCurrentThread.restype = wintypes.HANDLE
+    kernel.SetThreadPriority.argtypes = (wintypes.HANDLE, ctypes.c_int)
+    kernel.SetThreadPriority(kernel.GetCurrentThread(), 1)  # THREAD_PRIORITY_ABOVE_NORMAL
+
+
 def _run_worker(probe: ProbeInfo, clock_hz: int, channels: tuple[Channel, ...], rate_hz: int | None, stop, outbox,
                 pause, rtt: RTTConfig | None = None):
     sink = _BatchSink(rate_hz, outbox)
@@ -63,7 +78,8 @@ def _run_worker(probe: ProbeInfo, clock_hz: int, channels: tuple[Channel, ...], 
             with open_sampler(probe, clock_hz, channels, rate_hz, rtt) as run:
                 if not stop.is_set():
                     # 在通知界面开始前设置优先级，采样进程退出时由 Windows 回收。
-                    if sys.platform == "win32" and rate_hz is not None and rate_hz >= HIGH_RATE_HZ:
+                    # RTT 与最大速率模式 rate_hz 为 None，同样需要高优先级以减少读取抖动。
+                    if sys.platform == "win32" and (rate_hz is None or rate_hz >= HIGH_RATE_HZ):
                         _raise_windows_sampling_priority()
                     outbox.put(("connected", None), timeout=2)
                     run(sink, stop, pause)
@@ -136,6 +152,8 @@ class SamplingProcess:
             self._stop.set()
 
     def _receive(self):
+        if sys.platform == "win32":
+            _raise_windows_thread_priority()
         error = ""
         try:
             while True:
@@ -154,6 +172,8 @@ class SamplingProcess:
                 elif event == "rows":
                     # 接收线程直接写环形缓冲，Tk 主线程只读取可视窗口。
                     self._capture.append_batch(data)
+                elif event == "columns":
+                    self._capture.append_columns(*data)
                 elif event == "stopped":
                     error = data
                     break

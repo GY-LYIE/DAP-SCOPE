@@ -190,6 +190,9 @@ class JLinkNativeRTTStream:
 
     START_TIMEOUT_S = 1.0
     POLL_INTERVAL_S = 0.002
+    # DLL 一次 rtt_read 最多返回缓冲区大小的数据，积压会被拆成多次读取；
+    # RTTReader 需要排空连续可读的数据后再把整批帧分配到同一时间区间。
+    drain_reads = True
 
     def __init__(self, link, device: str | None, control_block: int, channel: int):
         dll = getattr(link, "_dll", None)

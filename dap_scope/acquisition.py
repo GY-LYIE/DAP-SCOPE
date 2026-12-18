@@ -291,6 +291,90 @@ class Capture:
             self._missed += missed
             self._read_errors += read_errors
 
+    def append_columns(self, sequences: bytes, times: bytes, read_us: bytes,
+                       missed_before: bytes, columns: tuple[bytes, ...]):
+        # RTT 等连续帧流按列传输：接收端直接从整块字节重建数组并批量写入环形缓冲。
+        values = [array("q") for _ in range(4)]
+        for target, raw in zip(values, (sequences, times, read_us, missed_before)):
+            target.frombytes(raw)
+        count = len(values[1])
+        if not count:
+            return
+        column_values = []
+        for target, raw in zip(self._value_columns, columns):
+            column = array(target.typecode)
+            column.frombytes(raw)
+            column_values.append(column)
+        if (len(column_values) != len(self._value_columns)
+                or any(len(value) != count for value in (*values, *column_values))):
+            raise ValueError("列式样本批次长度不一致。")
+        seq_column, time_column, read_column, missed_column = values
+        missed = sum(missed_column)
+        valid_data = b"\x01" * count
+        with self._lock:
+            if not self._count:
+                self._first_us = time_column[0]
+            capacity = self._capacity
+            with self._archive_lock:
+                archive_active = (self._archive_dir is not None
+                                  and not self._archive_closed
+                                  and not self._archive_closing)
+            if archive_active and capacity is not None:
+                final_length = min(capacity, self._length + count)
+                evicted_total = self._length + count - final_length
+                if evicted_total:
+                    evicted = [self._sample_locked(index)
+                               for index in range(min(evicted_total, self._length))]
+                    for index in range(evicted_total - len(evicted)):
+                        evicted.append(Sample(
+                            seq_column[index], time_column[index], read_column[index],
+                            missed_column[index],
+                            tuple(column[index] for column in column_values)))
+                    self._archive_enqueue_rows_locked(evicted)
+            if capacity != 0:
+                sources = [
+                    (self._sequences, seq_column), (self._times, time_column),
+                    (self._read_us, read_column), (self._missed_before, missed_column),
+                    *zip(self._value_columns, column_values),
+                    *((valid, valid_data) for valid in self._valid_columns),
+                ]
+                if capacity is None or self._length + count <= capacity:
+                    for target, data in sources:
+                        target.extend(data)
+                    self._length += count
+                else:
+                    free = capacity - self._length
+                    if free > 0:
+                        for target, data in sources:
+                            target.extend(data[:free])
+                    remaining = count - free
+                    head = self._head
+                    if remaining >= capacity:
+                        head = (head + remaining) % capacity
+                        start = free + remaining - capacity
+                        for target, data in sources:
+                            self._write_ring_locked(target, data[start:count], head)
+                    else:
+                        for target, data in sources:
+                            self._write_ring_locked(target, data[free:], head)
+                        head = (head + remaining) % capacity
+                    self._head = head
+                    self._length = capacity
+            self._count += count
+            self._missed += missed
+
+    def _write_ring_locked(self, column, data, start: int):
+        # 按环形位置把整段数据写入固定容量列数组，跨末尾时拆成两段切片赋值。
+        capacity = self._capacity
+        total = len(data)
+        position = 0
+        cursor = start
+        while position < total:
+            take = min(total - position, capacity - cursor)
+            column[cursor:cursor + take] = data[position:position + take]
+            position += take
+            cursor = (cursor + take) % capacity
+
     def _archive_enqueue_rows_locked(self, rows):
         # 仅入队，不持锁写盘；队列满时短暂等待后台线程消费。
         if not rows or self._archive_queue is None:
