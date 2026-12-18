@@ -6,8 +6,8 @@ import unittest
 from dap_scope.acquisition import Capture, Sample
 from dap_scope.timeline import (
     Timeline, _clamp_view, _clip_segment, _curve_coords, _ruler_ticks,
-    _same_point, _scroll_start, _tick_step, _time_unit, display_value,
-    short_time, timebase_label,
+    _same_point, _scroll_start, _signed_value, _tick_step, _time_unit,
+    display_value, short_time, timebase_label,
 )
 from tests.helpers import make_channels
 
@@ -134,6 +134,9 @@ class TimelineHelperTests(unittest.TestCase):
         self.assertEqual(
             list(_curve_coords([(5, 2.0)], 0, 10, 0.0, 5.0, 0, 10, 1.0, 1.0, 3.0, 0.0)),
             [])
+        self.assertEqual(_signed_value(0.0), "0")
+        self.assertEqual(_signed_value(2.5), "+2.5")
+        self.assertEqual(_signed_value(-3), "-3")
 
     def test_display_and_scale_helpers(self):
         self.assertEqual(display_value(None), "—")
@@ -156,6 +159,78 @@ class TimelineHelperTests(unittest.TestCase):
 
 
 class TimelineTkTests(unittest.TestCase):
+    def test_cursor_menu_deletes_a_b_or_all_cursors(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:  # pragma: no cover - headless environments
+            self.skipTest(f"Tk unavailable: {exc}")
+        try:
+            try:
+                root.attributes("-alpha", 0.0)
+            except tk.TclError:
+                pass
+            root.geometry("700x400")
+            changed = []
+            timeline = Timeline(root, lambda: changed.append(True))
+            timeline.pack(fill="both", expand=True)
+            root.update()
+            rows = (Sample(1, 0, 1, 0, (1.0,)), Sample(2, 1000, 1, 0, (2.0,)))
+            timeline.select(rows[0])
+            timeline.select_b(rows[1])
+            self.assertEqual(timeline.selected, rows[0])
+            self.assertEqual(timeline.selected_b, rows[1])
+
+            menu = timeline._cursor_menu()
+            try:
+                self.assertEqual(menu.entrycget(0, "label"), "删除 A 游标")
+                self.assertEqual(menu.entrycget(1, "label"), "删除 B 游标")
+                self.assertEqual(menu.entrycget(3, "label"), "删除全部游标")
+                self.assertEqual(menu.entrycget(0, "state"), "normal")
+                self.assertEqual(menu.entrycget(1, "state"), "normal")
+                self.assertEqual(menu.entrycget(3, "state"), "normal")
+                before = len(changed)
+                menu.invoke(0)
+                self.assertIsNone(timeline.selected)
+                self.assertEqual(timeline.selected_b, rows[1])
+                self.assertGreater(len(changed), before)
+            finally:
+                menu.destroy()
+
+            menu = timeline._cursor_menu()
+            try:
+                self.assertEqual(menu.entrycget(0, "state"), "disabled")
+                self.assertEqual(menu.entrycget(1, "state"), "normal")
+                self.assertEqual(menu.entrycget(3, "state"), "normal")
+                menu.invoke(1)
+                self.assertIsNone(timeline.selected_b)
+            finally:
+                menu.destroy()
+
+            menu = timeline._cursor_menu()
+            try:
+                self.assertEqual(menu.entrycget(0, "state"), "disabled")
+                self.assertEqual(menu.entrycget(1, "state"), "disabled")
+                self.assertEqual(menu.entrycget(3, "state"), "disabled")
+            finally:
+                menu.destroy()
+
+            # 清除全部游标同时结束悬停预览并通知重绘。
+            timeline.select(rows[0])
+            timeline.select_b(rows[1])
+            timeline._hover = (120, 120)
+            before = len(changed)
+            timeline.clear_cursors()
+            self.assertIsNone(timeline.selected)
+            self.assertIsNone(timeline.selected_b)
+            self.assertIsNone(timeline._hover)
+            self.assertGreater(len(changed), before)
+            # 已无游标时再次清除不触发额外重绘。
+            before = len(changed)
+            timeline.clear_cursors()
+            self.assertEqual(len(changed), before)
+        finally:
+            root.destroy()
+
     def test_timeline_draw_smoke(self):
         try:
             root = tk.Tk()
@@ -206,15 +281,30 @@ class TimelineTkTests(unittest.TestCase):
             root.update()
             self.assertIsNotNone(timeline.selected)
 
-            # 每通道显示缩放：只保存非恒等变换，恢复默认后清空。
+            # 双游标与每通道显示缩放：A 为主游标，B 不改变样本表选中项。
+            timeline.select(rows[100])
+            timeline.select_b(rows[220])
             timeline.set_scales({0: (2.0, 10.0)})
+            self.assertEqual(timeline.selected.sequence, rows[100].sequence)
+            self.assertEqual(timeline.selected_b.sequence, rows[220].sequence)
             self.assertEqual(timeline.scales, {0: (2.0, 10.0)})
             timeline.fit_x(50_000)
             timeline.draw()
             root.update()
-            self.assertEqual(timeline.scales, {0: (2.0, 10.0)})
+            keys = set(timeline._cursor_items)
+            self.assertIn("pinned", keys)
+            self.assertIn("pinned_b", keys)
+            texts = [timeline.itemcget(ident, "text")
+                     for ident, _, _ in timeline._cursor_items.values()
+                     if timeline.type(ident) == "text"]
+            self.assertTrue(any(text.startswith("A ") and "Δt" in text for text in texts))
+            self.assertTrue(any(text.startswith("B ") for text in texts))
+            self.assertTrue(any("Δ" in text for text in texts))
             timeline.set_scales({0: (1.0, 0.0)})
             self.assertEqual(timeline.scales, {})
+            timeline.set_follow()
+            self.assertIsNone(timeline.selected)
+            self.assertIsNone(timeline.selected_b)
         finally:
             root.destroy()
 

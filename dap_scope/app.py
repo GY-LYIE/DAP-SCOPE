@@ -41,8 +41,8 @@ SAMPLE_ROWS = 6  # 表格始终只创建可见行，纵向滑块映射到完整�
 def _clock_option_text(clock_hz: int) -> str:
     return f"{clock_hz / 1_000_000:g}"
 HISTORY_TIMEBASE_US = 50_000  # 曲线重绘页打开文件时的默认每格时间（50 ms/Div）。
-CHART_HELP = "Ctrl+滚轮 缩放时间  ·  Shift+滚轮 缩放数值  ·  拖动平移"
-CHART_SHORT_HELP = "Ctrl+滚轮 横轴 · Shift+滚轮 纵轴"
+CHART_HELP = "Ctrl+滚轮 缩放时间  ·  Shift+滚轮 缩放数值  ·  拖动平移  ·  Ctrl+点击 游标 B"
+CHART_SHORT_HELP = "Ctrl+滚轮 横轴 · Shift+滚轮 纵轴 · Ctrl+点击 B"
 
 
 def label(parent, text="", size=10, color="ink", *, bold=False, **kwargs):
@@ -56,6 +56,18 @@ def label(parent, text="", size=10, color="ink", *, bold=False, **kwargs):
     if role:
         roles["foreground"] = color
     return theme_widget(widget, theme, **roles)
+
+
+def _cursor_note(selected, second, help_text):
+    if selected is not None and second is not None:
+        delta = second.time_us - selected.time_us
+        return (f"A {short_time(selected.time_us)}  ·  B {short_time(second.time_us)}"
+                f"  ·  Δt {short_time(delta, signed=True)}")
+    if selected is not None:
+        return f"游标 {short_time(selected.time_us)}  ·  样本 {selected.sequence:,}"
+    if second is not None:
+        return f"游标 B {short_time(second.time_us)}  ·  样本 {second.sequence:,}"
+    return help_text
 
 
 class App:
@@ -2708,10 +2720,9 @@ class App:
         index = TIMEBASE_US.index(self.timeline.timebase_us)
         if self.timebase_combo.current() != index:
             self.timebase_combo.current(index)
-        selected = self.timeline.selected
         # 小窗口优先保留时基和按钮，标题旁使用较短的快捷键说明。
         help_text = CHART_HELP if self.chart_note.winfo_width() >= self._chart_help_width else CHART_SHORT_HELP
-        note = f"游标 {short_time(selected.time_us)}  ·  样本 {selected.sequence:,}" if selected else help_text
+        note = _cursor_note(self.timeline.selected, self.timeline.selected_b, help_text)
         if self.chart_note.cget("text") != note:
             self.chart_note.configure(text=note)
 
@@ -3339,10 +3350,9 @@ class App:
         index = TIMEBASE_US.index(self.history_timeline.timebase_us)
         if self.history_timebase_combo.current() != index:
             self.history_timebase_combo.current(index)
-        selected = self.history_timeline.selected
         help_text = (CHART_HELP if self.history_note.winfo_width() >= self._history_help_width
                      else CHART_SHORT_HELP)
-        note = f"游标 {short_time(selected.time_us)}  ·  样本 {selected.sequence:,}" if selected else help_text
+        note = _cursor_note(self.history_timeline.selected, self.history_timeline.selected_b, help_text)
         if self.history_note.cget("text") != note:
             self.history_note.configure(text=note)
 

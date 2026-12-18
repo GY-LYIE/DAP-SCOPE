@@ -31,6 +31,18 @@ def short_time(us: int, *, signed=False) -> str:
         return f"{sign}{us / 1_000:.3f} ms"
     return f"{sign}{us} µs"
 
+def _signed_value(value, precision=6) -> str:
+    if value is None:
+        return "—"
+    if value == 0:
+        return display_value(value, precision)
+    if isinstance(value, float):
+        return f"{value:+.{precision}g}"
+    if isinstance(value, int):
+        return f"{value:+d}"
+    return str(value)
+
+
 def _tick_step(span: float, divisions: int) -> float:
     # 纵轴自动选择 1／2／5 刻度，横轴的间距由时基档位决定。
     target_step = span / divisions
@@ -209,6 +221,7 @@ class Timeline(tk.Canvas):
         self.hidden: frozenset[int] = frozenset()  # 隐藏的通道仍保留在样本表中。
         self.scales: dict[int, tuple[float, float]] = {}  # 每通道显示变换：(增益, 偏移)。
         self.selected: Sample | None = None
+        self.selected_b: Sample | None = None
         self.follow = True
         self.timebase_us = DEFAULT_TIMEBASE_US
         self._time_divisions = 8
@@ -240,6 +253,7 @@ class Timeline(tk.Canvas):
         self.bind("<Button-1>", self._press)
         self.bind("<B1-Motion>", self._move)
         self.bind("<ButtonRelease-1>", self._release)
+        self.bind("<Button-3>", self._show_cursor_menu)
 
     def attach_scrollbars(self, time_scroll, value_scroll):
         self._time_scroll = time_scroll
@@ -263,6 +277,7 @@ class Timeline(tk.Canvas):
     def set_capture(self, capture: Capture | ColumnarCapture):
         self.capture = capture
         self.selected = None
+        self.selected_b = None
         self.follow = True
         self.start = 0.0
         self.y_view = None
@@ -273,7 +288,28 @@ class Timeline(tk.Canvas):
     def set_follow(self):
         self.follow = True
         self.selected = None
+        self.selected_b = None
         self.changed()
+
+    def clear_cursor_a(self):
+        if self.selected is not None:
+            self.selected = None
+            self._hover = None
+            self.changed()
+
+    def clear_cursor_b(self):
+        if self.selected_b is not None:
+            self.selected_b = None
+            self._hover = None
+            self.changed()
+
+    def clear_cursors(self):
+        changed = self.selected is not None or self.selected_b is not None or self._hover is not None
+        self.selected = None
+        self.selected_b = None
+        self._hover = None
+        if changed:
+            self.changed()
 
     def set_hidden(self, indices):
         hidden = frozenset(indices)
@@ -339,6 +375,14 @@ class Timeline(tk.Canvas):
 
     def select(self, row: Sample):
         self.selected = row
+        self.follow = False
+        if not self.start <= row.time_us <= self.start + self.span:
+            self.start = row.time_us - self.span / 2
+        self.changed()
+
+    def select_b(self, row: Sample):
+        # 第二个固定游标不改变样本表选中项，只用于与 A 游标比较 Δt/Δv。
+        self.selected_b = row
         self.follow = False
         if not self.start <= row.time_us <= self.start + self.span:
             self.start = row.time_us - self.span / 2
@@ -428,6 +472,33 @@ class Timeline(tk.Canvas):
             self._hover = None
             self.changed()
 
+    def _cursor_menu(self):
+        menu = tk.Menu(self, tearoff=0, bg=self.theme.card, fg=self.theme.ink,
+                       activebackground=self.theme.select_bg, activeforeground=self.theme.ink,
+                       disabledforeground=self.theme.muted, bd=0, relief="flat",
+                       font=(FONT, 9))
+        has_a = self.selected is not None
+        has_b = self.selected_b is not None
+        menu.add_command(label="删除 A 游标", state="normal" if has_a else "disabled",
+                         command=self.clear_cursor_a)
+        menu.add_command(label="删除 B 游标", state="normal" if has_b else "disabled",
+                         command=self.clear_cursor_b)
+        menu.add_separator()
+        menu.add_command(label="删除全部游标", state="normal" if has_a or has_b else "disabled",
+                         command=self.clear_cursors)
+        return menu
+
+    def _show_cursor_menu(self, event):
+        # 右键打开菜单前结束悬停预览，避免删除游标后残留悬停线。
+        self._hover = None
+        self.changed()
+        menu = self._cursor_menu()
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
     def _pick_sample(self, x, y):
         left, right = self._plot_limits()
         if not self.capture or not self._plot_y or not left <= x <= right:
@@ -457,7 +528,11 @@ class Timeline(tk.Canvas):
         if drag and abs(event.x - drag[0]) <= 4:
             sample = self._pick_sample(event.x, event.y)
             if sample is not None:
-                self.select(sample)
+                # Ctrl+单击放置 B 游标，普通单击继续作为 A 游标并同步样本表。
+                if event.state & 0x0004:
+                    self.select_b(sample)
+                else:
+                    self.select(sample)
                 return
         self.changed()
 
@@ -508,6 +583,8 @@ class Timeline(tk.Canvas):
             self.start = last - self.span if bounds else 0
         if bounds and self.selected and self.selected.time_us < first:
             self.selected = None
+        if bounds and self.selected_b and self.selected_b.time_us < first:
+            self.selected_b = None
         self.start = _clamp_view(self.start, self.span, first, rightmost)
         end = self.start + self.span
         if self._time_scroll is not None:
@@ -687,12 +764,14 @@ class Timeline(tk.Canvas):
 
     def _draw_cursor(self):
         pinned = self.selected
+        pinned_b = self.selected_b
         hovered = self._pick_sample(*self._hover) if self._hover and not self._drag else None
         start, end = self._plot_time
         shown = pinned if pinned and start <= pinned.time_us <= end else None
-        row = hovered or shown
+        shown_b = pinned_b if pinned_b and start <= pinned_b.time_us <= end else None
+        row = hovered or shown or shown_b
         limits = self.y_view or self._auto_y
-        key = ((row, pinned, hovered, self._plot_x, self._plot_y, self._plot_time,
+        key = ((row, pinned, pinned_b, hovered, self._plot_x, self._plot_y, self._plot_time,
                 limits, self.hidden, tuple(sorted(self.scales.items())))
                if row and self._plot_y else None)
         if key == self._cursor_key:
@@ -705,33 +784,58 @@ class Timeline(tk.Canvas):
             self._paint(item, kind, "cursor_readout", *coords, cache=self._cursor_items, **style)
 
         if key is not None:
-            self._draw_cursor_items(paint, row, pinned, shown, hovered, limits)
+            self._draw_cursor_items(paint, row, pinned, shown, hovered, limits, pinned_b, shown_b)
         for item in self._cursor_items.keys() - used:
             ident, _, _ = self._cursor_items.pop(item)
             self.delete(ident)
 
-    def _draw_cursor_items(self, paint, row, pinned, shown, hovered, limits):
+    def _draw_cursor_items(self, paint, row, pinned, shown, hovered, limits, pinned_b, shown_b):
         left, right = self._plot_x
         top, bottom = self._plot_y
         start, end = self._plot_time
         low, high = limits
         pixels_per_us = (right - left) / (end - start)
         x = left + (row.time_us - start) * pixels_per_us
+        font = self._axis_font
+        height = font.metrics("linespace") + 2
+        b_x = None
         if shown:
-            # 固定游标用深色双像素线，悬停时保留位置供时间差对照。
+            # A 游标用深色双像素线，悬停时保留位置供时间差对照。
             fixed_x = left + (shown.time_us - start) * pixels_per_us
             paint("pinned", "line", fixed_x, top, fixed_x, bottom,
                   fill=self.theme.cursor_pinned, width=2)
-        if hovered and hovered is not shown:
+            paint("label_a", "text", fixed_x + (4 if fixed_x + 14 <= right else -4), bottom - 2,
+                  text="A", anchor="sw" if fixed_x + 14 <= right else "se",
+                  fill=self.theme.cursor_pinned, font=font)
+        if shown_b:
+            # B 游标与 A 区分颜色，两者同时固定时提供 Δt 与每通道 Δv。
+            b_x = left + (shown_b.time_us - start) * pixels_per_us
+            paint("pinned_b", "line", b_x, top, b_x, bottom, fill=self.theme.accent, width=2)
+            paint("label_b", "text", b_x + (4 if b_x + 14 <= right else -4), bottom - 2,
+                  text="B", anchor="sw" if b_x + 14 <= right else "se",
+                  fill=self.theme.accent, font=font)
+        if hovered and hovered is not shown and hovered is not shown_b:
             paint("hover", "line", x, top, x, bottom, fill=self.theme.muted)
         stamp = short_time(row.time_us)
         if pinned is not None and hovered is not None:
             diff = hovered.time_us - pinned.time_us
             stamp = f"{stamp}  ·  Δt {short_time(diff, signed=True)}"
+        elif row is shown and pinned_b is not None:
+            diff = pinned_b.time_us - pinned.time_us
+            stamp = f"A {short_time(row.time_us)}  ·  Δt {short_time(diff, signed=True)}"
+        elif row is shown_b:
+            stamp = f"B {short_time(row.time_us)}"
         scaled_values = [self._scaled_value(index, value) for index, value in enumerate(row.values)]
-        values = [display_value(value, precision=9) for value in scaled_values]
-        font = self._axis_font
-        height = font.metrics("linespace") + 2
+        compare_b = pinned_b if (pinned is not None and pinned_b is not None and row is shown) else None
+        values = []
+        for index, value in enumerate(scaled_values):
+            text = display_value(value, precision=9)
+            if compare_b is not None and index < len(compare_b.values):
+                other = self._scaled_value(index, compare_b.values[index])
+                if (value is not None and other is not None
+                        and math.isfinite(value) and math.isfinite(other)):
+                    text = f"{text}  Δ {_signed_value(other - value)}"
+            values.append(text)
         # 时间差标签单独取宽，避免悬停数值框被较长的时间标签撑宽。
         pad = 8
         stamp_width = font.measure(stamp) + pad
@@ -741,8 +845,20 @@ class Timeline(tk.Canvas):
         x0 = x + gap if on_right else max(left, x - gap - value_width)
         x1 = x0 + value_width
         stamp_x = min(max(left, x0), max(left, right - stamp_width))
+        stamp_y = top + height / 2 + 3
         self._cursor_badge(paint, "time", stamp_x, stamp_x + stamp_width,
-                           top + height / 2 + 3, height, stamp, self.theme.muted)
+                           stamp_y, height, stamp, self.theme.muted)
+        if shown_b and row is not shown_b and b_x is not None:
+            b_stamp = f"B {short_time(shown_b.time_us)}"
+            b_width = font.measure(b_stamp) + pad
+            b_right = b_x + gap + b_width <= right
+            b_text_x = b_x + gap if b_right else max(left, b_x - gap - b_width)
+            b_stamp_x = min(max(left, b_text_x), max(left, right - b_width))
+            b_stamp_y = stamp_y
+            if not (b_stamp_x + b_width + 4 <= stamp_x or stamp_x + stamp_width + 4 <= b_stamp_x):
+                b_stamp_y += height + 3
+            self._cursor_badge(paint, "time_b", b_stamp_x, b_stamp_x + b_width,
+                               b_stamp_y, height, b_stamp, self.theme.accent)
 
         marks = []
         for index, value in enumerate(scaled_values):
