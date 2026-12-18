@@ -47,6 +47,16 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m dap_scope
 ```
 
+## Run Tests
+
+Regression tests use the standard-library `unittest` runner and need no probe or target hardware:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t . -v
+```
+
+They cover the columnar capture ring buffer and column batches, CSV export/load, waveform bucketing and boundary samples, timeline clipping and pixel mapping, RTT layout/parsing/drain merging, the sampling process protocol, settings persistence, and a basic Tk draw smoke test. GitHub Actions runs the same command on Windows.
+
 ## Quick Start
 
 1. **Connect and select a probe.** Wire SWD and click **Scan**; a single probe is selected automatically, or choose one from the list.

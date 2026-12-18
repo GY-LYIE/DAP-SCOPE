@@ -47,6 +47,16 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m dap_scope
 ```
 
+## 运行测试
+
+回归测试使用标准库 `unittest`，不需要连接探针或目标板：
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -t . -v
+```
+
+测试覆盖采样环形缓冲与列式批量写入、CSV 导出／加载、波形分桶与边界补点、时间线裁剪与像素换算、RTT 布局／解析／分块合并、采样子进程协议、配置读写及基础 Tk 绘制冒烟；GitHub Actions 会在 Windows 上自动运行同一命令。
+
 ## 快速使用
 
 1. **连接并选择探针。** 接好 SWD 连线后点击「扫描」；只发现一个探针时自动选中，多个时在列表中切换。
