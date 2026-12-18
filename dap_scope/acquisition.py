@@ -571,6 +571,18 @@ class Capture:
                 return []
             return [self._sample_locked(index) for index in range(left, right)]
 
+    def boundary_samples(self, start_us: float, end_us: float):
+        with self._lock:
+            if not self._length:
+                return None, None, None, None
+            first_index = self._lower_bound_time_locked(start_us)
+            last_index = self._upper_bound_time_locked(end_us, first_index)
+            before = self._sample_locked(first_index - 1) if first_index > 0 else None
+            first = self._sample_locked(first_index) if first_index < last_index else None
+            last = self._sample_locked(last_index - 1) if first_index < last_index else None
+            after = self._sample_locked(last_index) if last_index < self._length else None
+            return before, first, last, after
+
     def nearest(self, time_us: float, start_us: float, end_us: float) -> Sample | None:
         # 游标直接找缓冲区里的原始样本，避免依赖已抽稀的绘图数据。
         with self._lock:
@@ -710,6 +722,19 @@ class ColumnarCapture:
         if left >= right:
             return []
         return [self._row(index) for index in range(left, right)]
+
+    def boundary_samples(self, start_us: float, end_us: float):
+        count = self._count
+        if not count:
+            return None, None, None, None
+        times = self._times
+        first_index = bisect.bisect_left(times, start_us, 0, count)
+        last_index = bisect.bisect_right(times, end_us, first_index, count)
+        before = self._row(first_index - 1) if first_index > 0 else None
+        first = self._row(first_index) if first_index < last_index else None
+        last = self._row(last_index - 1) if first_index < last_index else None
+        after = self._row(last_index) if last_index < count else None
+        return before, first, last, after
 
     def nearest(self, time_us: float, start_us: float, end_us: float) -> Sample | None:
         count = self._count

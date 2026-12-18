@@ -18,6 +18,15 @@ def _append_extremes(result, points):
     result.extend(points[index] for index in sorted({0, low, high, len(points) - 1}))
 
 
+def _valid_point(sample: Sample | None, channel_index: int) -> Point | None:
+    if sample is None:
+        return None
+    value = sample.values[channel_index]
+    if value is None or not math.isfinite(value):
+        return None
+    return sample.time_us, value
+
+
 def _summarize(rows: list[Sample], channel_count: int) -> list[list[Point | None]]:
     channels = []
     for index in range(channel_count):
@@ -189,4 +198,24 @@ class Waveform:
         for curve, segment in zip(curves, segments):
             if segment:
                 curve.append(segment)
+        self._extend_edges(capture, curves, start_us, end_us)
         return curves, low, high
+
+    @staticmethod
+    def _extend_edges(capture, curves, start_us: float, end_us: float):
+        # 相邻样本可能落在视窗两侧；补上它们，折线才能从视窗边缘进出而不是凭空截断。
+        before, first, last, after = capture.boundary_samples(start_us, end_us)
+        for index, curve in enumerate(curves):
+            before_point = _valid_point(before, index)
+            after_point = _valid_point(after, index)
+            if not curve:
+                # 视窗落在两个相邻有效样本之间时仍画出穿过视窗的线段。
+                if first is None and before_point is not None and after_point is not None:
+                    curve.append([before_point, after_point])
+                continue
+            if (before_point is not None and first is not None
+                    and curve[0][0][0] == first.time_us):
+                curve[0].insert(0, before_point)
+            if (after_point is not None and last is not None
+                    and curve[-1][-1][0] == last.time_us):
+                curve[-1].append(after_point)

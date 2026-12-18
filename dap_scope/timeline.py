@@ -1,7 +1,6 @@
 import bisect
 import math
 import tkinter as tk
-from itertools import pairwise
 from tkinter import font as tk_font
 
 from .acquisition import Capture, ColumnarCapture, Sample
@@ -72,28 +71,123 @@ def _scroll_start(args, start, span, lower, upper):
     return _clamp_view(target, span, lower, upper)
 
 
-def _clip_curve(points, lower, upper):
-    # 手动调整纵轴时只画落在图内的线段，跨边界处插值求出交点。
-    if len(points) == 1:
-        if lower <= points[0][1] <= upper:
-            yield points
-        return
-    visible = []
-    for (x0, y0), (x1, y1) in pairwise(points):
-        if max(y0, y1) < lower or min(y0, y1) > upper:
+def _clip_segment(x0, y0, x1, y1, x_min, x_max, y_min, y_max):
+    # Liang-Barsky 线段裁剪，仅返回矩形内部分。
+    dx, dy = x1 - x0, y1 - y0
+    t0, t1 = 0.0, 1.0
+    for p, q in (
+        (-dx, x0 - x_min), (dx, x_max - x0),
+        (-dy, y0 - y_min), (dy, y_max - y0),
+    ):
+        if p == 0:
+            if q < 0:
+                return None
             continue
-        if not visible:
-            start = min(upper, max(lower, y0))
-            x = x0 if start == y0 else x0 + (x1 - x0) * (start - y0) / (y1 - y0)
-            visible.append((x, start))
-        end = min(upper, max(lower, y1))
-        x = x1 if end == y1 else x0 + (x1 - x0) * (end - y0) / (y1 - y0)
-        visible.append((x, end))
-        if end != y1:
-            yield visible
-            visible = []
-    if visible:
-        yield visible
+        ratio = q / p
+        if p < 0:
+            if ratio > t1:
+                return None
+            if ratio > t0:
+                t0 = ratio
+        else:
+            if ratio < t0:
+                return None
+            if ratio < t1:
+                t1 = ratio
+    if t0 > t1:
+        return None
+    # 未裁剪的一端直接复用原始端点，避免浮点回算导致相邻点无法精确衔接。
+    start = (x0, y0) if t0 == 0 else (x0 + dx * t0, y0 + dy * t0)
+    end = (x1, y1) if t1 == 1 else (x0 + dx * t1, y0 + dy * t1)
+    return start, end
+
+
+def _same_point(a, b):
+    return (math.isclose(a[0], b[0], rel_tol=1e-12, abs_tol=1e-9)
+            and math.isclose(a[1], b[1], rel_tol=1e-12, abs_tol=1e-9))
+
+
+def _curve_coords(points, start_us, end_us, lower, upper,
+                  left, bottom, x_scale, y_scale):
+    # 把一条折线裁剪到视窗并直接换算为整数像素坐标；全部在视窗内时走无裁剪快路径，
+    # 只有跨越视窗边界的线段才调用 Liang-Barsky。
+    count = len(points)
+    if count == 0:
+        return
+    round_ = round
+
+    if count == 1:
+        instant, value = points[0]
+        if start_us <= instant <= end_us and lower <= value <= upper:
+            yield [round_(left + (instant - start_us) * x_scale),
+                   round_(bottom - (value - lower) * y_scale)]
+        return
+    coords = []
+    active = False
+    last_float = None
+    last_x = last_y = previous_y = None
+    x0, y0 = points[0]
+    inside_previous = start_us <= x0 <= end_us and lower <= y0 <= upper
+    for point in points[1:]:
+        x1, y1 = point
+        inside = start_us <= x1 <= end_us and lower <= y1 <= upper
+        if inside_previous and inside:
+            if not active:
+                coords = [round_(left + (x0 - start_us) * x_scale),
+                          round_(bottom - (y0 - lower) * y_scale)]
+                last_x, last_y = coords
+                previous_y = None
+                active = True
+            x = round_(left + (x1 - start_us) * x_scale)
+            y = round_(bottom - (y1 - lower) * y_scale)
+            if previous_y is not None and previous_y == last_y == y:
+                # 小于单个像素的水平变化不重复发送给 Windows Canvas。
+                coords[-2] = x
+                last_x = x
+            elif x != last_x or y != last_y:
+                coords.append(x)
+                coords.append(y)
+                previous_y, last_x, last_y = last_y, x, y
+            last_float = point
+        else:
+            clipped = _clip_segment(x0, y0, x1, y1, start_us, end_us, lower, upper)
+            if clipped is None:
+                if active:
+                    yield coords
+                    coords = []
+                    active = False
+                    last_float = None
+                    last_x = last_y = previous_y = None
+            else:
+                start, end = clipped
+                if active and not _same_point(last_float, start):
+                    yield coords
+                    coords = []
+                    active = False
+                    last_x = last_y = previous_y = None
+                if not active and _same_point(start, end):
+                    pass
+                else:
+                    for fx, fy in (start, end):
+                        x = round_(left + (fx - start_us) * x_scale)
+                        y = round_(bottom - (fy - lower) * y_scale)
+                        if not active:
+                            coords = [x, y]
+                            last_x, last_y = x, y
+                            previous_y = None
+                            active = True
+                        elif previous_y is not None and previous_y == last_y == y:
+                            coords[-2] = x
+                            last_x = x
+                        elif x != last_x or y != last_y:
+                            coords.append(x)
+                            coords.append(y)
+                            previous_y, last_x, last_y = last_y, x, y
+                last_float = end
+        x0, y0 = x1, y1
+        inside_previous = inside
+    if active:
+        yield coords
 
 
 class Timeline(tk.Canvas):
@@ -396,20 +490,28 @@ class Timeline(tk.Canvas):
             return
 
         curves = []
-        if bounds:
-            # 约 3 个屏幕像素为一列，各通道在该列共用时间分桶并保留峰值。
-            column_us = max(1, math.ceil(self.span / (width // 3)))
-            curves, _, _ = self._waveform.curves(capture, self.start, min(last, end), column_us)
         low, high = math.inf, -math.inf
-        for index, curve in enumerate(curves):
-            if index in self.hidden:
-                continue
-            for segment in curve:
-                for _, value in segment:
-                    if value < low:
-                        low = value
-                    if value > high:
-                        high = value
+        if bounds:
+            # 约 4 个屏幕像素为一列，各通道在该列共用时间分桶并保留峰值。
+            column_us = max(1, math.ceil(self.span / (width // 4)))
+            curves, data_low, data_high = self._waveform.curves(
+                capture, self.start, min(last, end), column_us)
+            if self.hidden:
+                for index, curve in enumerate(curves):
+                    if index in self.hidden:
+                        continue
+                    for segment in curve:
+                        for instant, value in segment:
+                            # 视窗外的相邻样本只用于连接线段，不参与纵轴自动量程。
+                            if not self.start <= instant <= end:
+                                continue
+                            if value < low:
+                                low = value
+                            if value > high:
+                                high = value
+            else:
+                # Waveform 已算出所有可见通道的极值，隐藏通道集合为空时无需再遍历一遍点。
+                low, high = data_low, data_high
         axis_line = self._axis_font.metrics("linespace")
         bottom = height - axis_line - 11
         divisions = max(2, (bottom - axis_line) // 48)
@@ -496,28 +598,25 @@ class Timeline(tk.Canvas):
                         text=text, fill=theme.tick_text, font=self._axis_font)
         self._paint("axes", "line", "scales", left, top, left, bottom, right, bottom, fill=theme.axis)
 
+        x_scale = (right - left) / self.span
+        y_scale = (bottom - top) / (y_max - y_min)
         for index, curve in enumerate(curves):
             if index in self.hidden:
                 continue
             color = COLORS[index % len(COLORS)]
-            visible = (points for segment in curve for points in
-                       ((segment,) if self.y_view is None else _clip_curve(segment, y_min, y_max)))
-            for slot, points in enumerate(visible):
-                coords = []
-                for instant, value in points:
-                    x, y = round(x_at(instant)), round(y_at(value))
-                    if len(coords) >= 4 and coords[-1] == coords[-3] == y:
-                        # 小于单个像素的水平变化不重复发送给 Windows Canvas。
-                        coords[-2] = x
-                    elif not coords or coords[-2] != x or coords[-1] != y:
-                        coords.extend((x, y))
-                if len(coords) > 2:
-                    self._paint(("wave", index, slot), "line", "waves", *coords,
-                                fill=color, width=1)
-                else:
-                    x, dot_y = coords
-                    self._paint(("dot", index, slot), "oval", "waves",
-                                x - 2, dot_y - 2, x + 2, dot_y + 2, fill=color, outline="")
+            slot = 0
+            for segment in curve:
+                for coords in _curve_coords(
+                        segment, self.start, end, y_min, y_max,
+                        left, bottom, x_scale, y_scale):
+                    if len(coords) > 2:
+                        self._paint(("wave", index, slot), "line", "waves", *coords,
+                                    fill=color, width=1)
+                    else:
+                        x, dot_y = coords
+                        self._paint(("dot", index, slot), "oval", "waves",
+                                    x - 2, dot_y - 2, x + 2, dot_y + 2, fill=color, outline="")
+                    slot += 1
 
         visible_curves = [curve for index, curve in enumerate(curves) if index not in self.hidden]
         if not any(visible_curves):
