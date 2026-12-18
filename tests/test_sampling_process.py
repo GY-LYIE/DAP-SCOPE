@@ -8,6 +8,7 @@ from dap_scope.acquisition import Capture, Sample
 from dap_scope.probe import ProbeInfo
 from dap_scope import sampling_process
 from dap_scope.sampling_process import SamplingProcess, _BatchSink, _run_worker
+from dap_scope.trigger import EdgeTrigger, TriggerConfig
 from tests.helpers import make_channels, pack_columns
 
 
@@ -148,14 +149,22 @@ class ReceiveTests(unittest.TestCase):
         def close(self):
             self.closed = True
 
-    def _make_process(self, capture, events, process):
+    def _make_process(self, capture, events, process, trigger=None):
         proc = object.__new__(SamplingProcess)
         proc._capture = capture
         proc._messages = queue.SimpleQueue()
         proc._outbox = self.FakeOutbox(events)
         proc._process = process
         proc._stop_at = None
+        proc._stop = threading.Event()
+        proc._trigger = trigger
         return proc
+
+    def _messages(self, proc):
+        messages = []
+        while not proc._messages.empty():
+            messages.append(proc._messages.get_nowait())
+        return messages
 
     def test_receive_rows_columns_and_shutdown(self):
         channels = make_channels("f32")
@@ -179,6 +188,65 @@ class ReceiveTests(unittest.TestCase):
                          [(1.5,), (2.5,)])
         self.assertTrue(process.joined and process.closed)
         self.assertTrue(proc._outbox.closed)
+
+    def test_receive_rows_trigger_marks_event_and_requests_stop(self):
+        channels = make_channels("f32")
+        capture = Capture(channels, None, "test", maxlen=10)
+        rows = (
+            Sample(1, 0, 5, 0, (0.0,)),
+            Sample(2, 1000, 5, 0, (1.0,)),
+            Sample(3, 2000, 5, 0, (3.0,)),
+            Sample(4, 3000, 5, 0, (4.0,)),
+        )
+        trigger = EdgeTrigger(TriggerConfig(0, "rising", 2.0, "ch0"))
+        process = self.FakeProcess()
+        proc = self._make_process(
+            capture, [("connected", None), ("rows", rows), ("stopped", "")], process,
+            trigger=trigger)
+        with mock.patch.object(sampling_process, "_raise_windows_thread_priority"):
+            proc._receive()
+        messages = self._messages(proc)
+        self.assertEqual([event for event, _ in messages], ["capture", "triggered", "stopped"])
+        event = messages[1][1]
+        self.assertEqual((event.sequence, event.time_us, event.value), (3, 2000, 3.0))
+        # 触发所在批次完整保留，并已向子进程发出停止请求。
+        self.assertEqual([sample.sequence for sample in capture.snapshot()], [1, 2, 3, 4])
+        self.assertTrue(proc.stopping)
+        self.assertTrue(proc._stop.is_set())
+
+    def test_receive_columns_trigger_and_manual_stop_suppresses_trigger(self):
+        channels = make_channels("f32", "i32")
+        capture = Capture(channels, None, "rtt", maxlen=10)
+        rows = (
+            Sample(1, 0, 5, 0, (0.0, 4)),
+            Sample(2, 1000, 5, 0, (1.0, 4)),
+            Sample(3, 2000, 5, 0, (3.0, 4)),
+        )
+        payload = pack_columns(rows, channels)
+        trigger = EdgeTrigger(TriggerConfig(0, "rising", 2.0, "ch0"))
+        process = self.FakeProcess()
+        proc = self._make_process(
+            capture, [("connected", None), ("columns", payload), ("stopped", "")], process,
+            trigger=trigger)
+        with mock.patch.object(sampling_process, "_raise_windows_thread_priority"):
+            proc._receive()
+        messages = self._messages(proc)
+        self.assertEqual([event for event, _ in messages], ["capture", "triggered", "stopped"])
+        self.assertEqual(messages[1][1].sequence, 3)
+
+        # 用户已手动请求停止时，剩余批次继续写入但不再触发。
+        capture = Capture(channels, None, "rtt", maxlen=10)
+        trigger = EdgeTrigger(TriggerConfig(0, "rising", 2.0, "ch0"))
+        process = self.FakeProcess()
+        proc = self._make_process(
+            capture, [("connected", None), ("columns", payload), ("stopped", "")], process,
+            trigger=trigger)
+        proc.request_stop()
+        with mock.patch.object(sampling_process, "_raise_windows_thread_priority"):
+            proc._receive()
+        messages = self._messages(proc)
+        self.assertEqual([event for event, _ in messages], ["capture", "stopped"])
+        self.assertEqual(len(capture.snapshot()), 3)
 
     def test_receive_reports_unexpected_process_exit(self):
         capture = Capture(make_channels("f32"), None, "rtt", maxlen=10)

@@ -19,12 +19,14 @@ from .probe import ProbeInfo, list_probes, probe_clock_options, reset_target as 
 from .rtt import RTTConfig
 from .sampling_process import SamplingProcess
 from .settings import (BUFFER_ROW_OPTIONS, CAPTURE_DIR, CHANNEL_SETTINGS, DEFAULT_BUFFER_ROWS,
-                       RTTSettings, load_archive_overflow, load_buffer_rows,
+                       RTTSettings, TriggerSettings, load_archive_overflow, load_buffer_rows,
                        load_channel_scales, load_firmware_stamp, load_history_last_file,
                        load_history_timebase, load_rtt_settings, load_settings,
-                       load_skip_delete_confirm, load_swd_clock, load_theme, save_settings)
+                       load_skip_delete_confirm, load_swd_clock, load_theme,
+                       load_trigger_settings, save_settings)
 from .theme import FONT, MONO_FONT, THEME_ROLES, THEMES, Theme, get_theme
 from .timeline import COLORS, TIMEBASE_US, Timeline, display_value, short_time, timebase_label
+from .trigger import TRIGGER_EDGE_LABELS, TRIGGER_EDGES, EdgeTrigger, TriggerConfig
 from .widgets import (PARENT_BG, RoundedButton, RoundedPanel, checkbox_images, theme_widget,
                       themed_frame)
 
@@ -81,7 +83,9 @@ class App:
         self.skip_delete_confirm = load_skip_delete_confirm(settings_path)
         self.buffer_rows = load_buffer_rows(settings_path)
         self.archive_overflow = load_archive_overflow(settings_path)
+        self.trigger_settings = load_trigger_settings(settings_path)
         self.channel_scales = load_channel_scales(settings_path)
+        self._trigger_event = None
         root.dap_theme = self.theme
         root.configure(bg=self.theme.page)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -561,6 +565,10 @@ class App:
         self.reset_button = RoundedButton(toolbar, text="复位", theme=theme, style="Accent.TButton",
                                           takefocus=0, command=self._reset_target)
         self.reset_button.pack(side="right", padx=(5, 0))
+        self.trigger_button = RoundedButton(
+            toolbar, text="触发", theme=theme, takefocus=0, command=self.open_trigger_dialog,
+            style="Selected.TButton" if self.trigger_settings.enabled else "TButton")
+        self.trigger_button.pack(side="right", padx=(5, 0))
         # 操作提示与游标读数移到标题旁，腾出此前底部提示占用的绘图高度。
         self.chart_note = label(toolbar, CHART_HELP, 9, "muted", anchor="w")
         self.chart_note.pack(side="left", fill="x", expand=True, padx=(9, 4))
@@ -1132,6 +1140,7 @@ class App:
             button.configure(state="normal" if editable else "disabled")
         for button, _name in self._scale_buttons:
             button.configure(state="normal" if editable else "disabled")
+        self.trigger_button.configure(state="normal" if idle else "disabled")
         self.firmware_button.configure(
             state="normal" if editable and len(variable_channels) < MAX_CHANNELS else "disabled")
         self.change_firmware_button.configure(
@@ -1483,7 +1492,8 @@ class App:
             save_settings(self.settings_path, self.channels, path,
                           self._current_rtt_settings(), stamp, self.theme_key,
                           self.skip_delete_confirm, self.buffer_rows, self._current_clock_text(),
-                          self.archive_overflow, channel_scales=candidate)
+                          self.archive_overflow, trigger=self.trigger_settings,
+                          channel_scales=candidate)
             self.channel_scales = candidate
         except OSError as exc:
             notices.append(f"通道地址未能保存：{exc}")
@@ -1550,7 +1560,8 @@ class App:
             save_settings(self.settings_path, channels, self.firmware_path,
                           self._current_rtt_settings(), self._firmware_stamp, self.theme_key,
                           self.skip_delete_confirm, self.buffer_rows, self._current_clock_text(),
-                          self.archive_overflow, channel_scales=candidate)
+                          self.archive_overflow, trigger=self.trigger_settings,
+                          channel_scales=candidate)
         except OSError as exc:
             messagebox.showerror("无法保存通道", str(exc), parent=window)
             return False
@@ -1641,7 +1652,8 @@ class App:
             save_settings(self.settings_path, self.channels, self.firmware_path,
                           settings, self._firmware_stamp, self.theme_key,
                           self.skip_delete_confirm, self.buffer_rows, self._current_clock_text(),
-                          self.archive_overflow, channel_scales=candidate)
+                          self.archive_overflow, trigger=self.trigger_settings,
+                          channel_scales=candidate)
         except OSError as exc:
             messagebox.showerror("无法保存 RTT 字段", str(exc), parent=parent or self.root)
             return False
@@ -1985,7 +1997,8 @@ class App:
                 mode_map[name] = (new_gain, new_offset)
             if not mode_map:
                 candidate.pop(mode, None)
-            if not self._persist_display_settings(channel_scales=candidate, parent=window,
+            if not self._persist_display_settings(trigger=self.trigger_settings,
+                                                   channel_scales=candidate, parent=window,
                                                    error_title="无法保存缩放设置"):
                 return
             self.channel_scales = candidate
@@ -2004,6 +2017,93 @@ class App:
         window.bind("<Return>", lambda _event: save())
         gain_entry.focus_set()
         gain_entry.selection_range(0, "end")
+
+    def open_trigger_dialog(self):
+        if self.sampling is not None or self.reading_device or self.scanning or self.closing:
+            return
+        names = [channel.name for channel in self._display_channels()]
+        current = self.trigger_settings
+        window = self._dialog("简单触发", 390, 370)
+        content = themed_frame(window, self.theme, "card")
+        content.pack(fill="both", expand=True, padx=18, pady=14)
+        enabled_var = tk.BooleanVar(value=current.enabled)
+        ttk.Checkbutton(content, text="启用触发", variable=enabled_var,
+                        style="Settings.TCheckbutton", takefocus=0).pack(anchor="w")
+        label(content, "单次边沿触发：满足条件后自动停止采样，并保留触发前后的缓冲数据。",
+              9, "muted", anchor="w", justify="left", wraplength=340).pack(fill="x", pady=(4, 10))
+        label(content, "触发通道", 9, "muted", anchor="w").pack(fill="x", pady=(0, 2))
+        channel_var = tk.StringVar(
+            value=current.channel if current.channel in names else (names[0] if names else ""))
+        channel_combo = ttk.Combobox(content, textvariable=channel_var, values=names,
+                                     state="readonly" if names else "normal", font=(FONT, 10))
+        channel_combo.pack(fill="x", pady=(0, 8))
+        label(content, "边沿", 9, "muted", anchor="w").pack(fill="x", pady=(0, 2))
+        edge_labels = tuple(TRIGGER_EDGE_LABELS[edge] for edge in TRIGGER_EDGES)
+        edge_var = tk.StringVar(value=TRIGGER_EDGE_LABELS.get(current.edge, edge_labels[0]))
+        edge_combo = ttk.Combobox(content, textvariable=edge_var, values=edge_labels,
+                                  state="readonly", font=(FONT, 10))
+        edge_combo.pack(fill="x", pady=(0, 8))
+        label(content, "阈值", 9, "muted", anchor="w").pack(fill="x", pady=(0, 2))
+        threshold_var = tk.StringVar(value=f"{current.threshold:g}")
+        threshold_entry = ttk.Entry(content, textvariable=threshold_var, font=(FONT, 10))
+        threshold_entry.pack(fill="x")
+        bar = themed_frame(window, self.theme, "card")
+        bar.pack(fill="x", padx=18, pady=(0, 14), side="bottom")
+
+        def save():
+            name = channel_var.get().strip()
+            if enabled_var.get() and name not in names:
+                messagebox.showerror("触发设置", "启用触发前请从当前采样列表选择触发通道。", parent=window)
+                return
+            try:
+                threshold = float(threshold_var.get().strip())
+            except ValueError:
+                messagebox.showerror("触发设置", "触发阈值必须是有限数值。", parent=window)
+                return
+            if not isfinite(threshold):
+                messagebox.showerror("触发设置", "触发阈值必须是有限数值。", parent=window)
+                return
+            edge = next(key for key, text in TRIGGER_EDGE_LABELS.items() if text == edge_var.get())
+            settings = TriggerSettings(bool(enabled_var.get()), name, edge, threshold)
+            if not self._persist_display_settings(trigger=settings,
+                                                   channel_scales=self.channel_scales,
+                                                   parent=window, error_title="无法保存触发设置"):
+                return
+            self.trigger_settings = settings
+            window.destroy()
+            self._sync_trigger_button()
+            if settings.enabled:
+                self.detail.set(self._trigger_summary(settings, prefix="触发已启用"))
+            else:
+                self.detail.set("触发已关闭。")
+
+        RoundedButton(bar, text="保存", style="Primary.TButton", theme=self.theme,
+                      takefocus=0, command=save).pack(side="right")
+        window.bind("<Return>", lambda _event: save())
+        threshold_entry.focus_set()
+        threshold_entry.selection_range(0, "end")
+
+    def _sync_trigger_button(self):
+        if not hasattr(self, "trigger_button"):
+            return
+        try:
+            self.trigger_button.configure(
+                style="Selected.TButton" if self.trigger_settings.enabled else "TButton")
+        except tk.TclError:
+            pass
+
+    @staticmethod
+    def _trigger_summary(settings, *, prefix=""):
+        edge = TRIGGER_EDGE_LABELS.get(settings.edge, settings.edge)
+        text = f"通道 {settings.channel or '未选择'} · {edge} {settings.threshold:g}"
+        return f"{prefix} · {text}" if prefix else text
+
+    @staticmethod
+    def _trigger_detail(event, *, prefix):
+        edge = TRIGGER_EDGE_LABELS.get(event.edge, event.edge)
+        return (f"{prefix} · 通道 {event.channel_name} {edge} {event.threshold:g}"
+                f" · 样本 {event.sequence:,} · {short_time(event.time_us)}"
+                f" · 值 {display_value(event.value, precision=9)}")
 
     def choose_firmware(self):
         if self.sampling is not None or self.reading_device or self.scanning or self.closing:
@@ -2223,13 +2323,13 @@ class App:
         except ValueError:
             return load_swd_clock(self.settings_path)
 
-    def _persist_display_settings(self, *, channel_scales, parent=None,
+    def _persist_display_settings(self, *, trigger, channel_scales, parent=None,
                                   error_title="无法保存设置"):
         try:
             save_settings(self.settings_path, self.channels, self.firmware_path,
                           self._current_rtt_settings(), self._firmware_stamp, self.theme_key,
                           self.skip_delete_confirm, self.buffer_rows, self._current_clock_text(),
-                          self.archive_overflow, channel_scales=channel_scales)
+                          self.archive_overflow, trigger=trigger, channel_scales=channel_scales)
             return True
         except OSError as exc:
             if parent is not None:
@@ -2237,7 +2337,8 @@ class App:
             return False
 
     def _persist_rtt_settings(self):
-        self._persist_display_settings(channel_scales=self.channel_scales)
+        self._persist_display_settings(trigger=self.trigger_settings,
+                                       channel_scales=self.channel_scales)
 
     def _resolve_rtt_config(self) -> RTTConfig:
         text = self.rtt_address.get().strip()
@@ -2308,13 +2409,30 @@ class App:
         selected = self._selected_probe()
         if not channels or not selected:
             return
+        trigger = None
+        if self.trigger_settings.enabled:
+            names = [channel.name for channel in channels]
+            setting = self.trigger_settings
+            if setting.channel not in names:
+                messagebox.showerror(
+                    "触发设置",
+                    f"触发通道「{setting.channel or '未选择'}」不在当前采样列表中，"
+                    "请重新设置触发或关闭触发。", parent=self.root)
+                return
+            try:
+                trigger = EdgeTrigger(TriggerConfig(names.index(setting.channel), setting.edge,
+                                                    setting.threshold, setting.channel))
+            except ValueError as exc:
+                messagebox.showerror("触发设置", str(exc), parent=self.root)
+                return
         # 采集来源写入 CSV，后端与序列号共同关联本次采集和设备详情；RTT 在来源后加 -rtt。
         source = f"{selected.backend}-rtt" if rtt else selected.backend
         capture = Capture(channels, rate, source, maxlen=self.buffer_rows,
                           archive_dir=CAPTURE_DIR if self.archive_overflow else None)
         self._persist_rtt_settings()
+        self._trigger_event = None
         try:
-            sampler = SamplingProcess(selected, clock_hz, capture, self.messages, rtt)
+            sampler = SamplingProcess(selected, clock_hz, capture, self.messages, rtt, trigger=trigger)
             sampler.start()
         except Exception as exc:
             self.status.set("采样异常")
@@ -2324,7 +2442,10 @@ class App:
         self.paused = False
         self._sampling_link = (selected.key, clock_hz)
         self.status.set("正在连接")
-        self.detail.set("正在通过 SWD 附加到目标并定位 RTT 控制块。" if rtt else "正在通过 SWD 附加到目标。")
+        detail = "正在通过 SWD 附加到目标并定位 RTT 控制块。" if rtt else "正在通过 SWD 附加到目标。"
+        if trigger is not None:
+            detail += f"  {self._trigger_summary(self.trigger_settings, prefix='触发已布防')}。"
+        self.detail.set(detail)
         self._sync_controls()
 
     def _toggle_sampling(self):
@@ -2551,7 +2672,18 @@ class App:
                         self.detail.set("采样已暂停，点击「继续」恢复；点击「停止」结束本次采样。")
                     else:
                         self.status.set("正在采样")
-                        self.detail.set("采样时间来自主机单调时钟。")
+                        detail = "采样时间来自主机单调时钟。"
+                        if self.trigger_settings.enabled:
+                            detail += f"  {self._trigger_summary(self.trigger_settings)}，满足后自动停止。"
+                        self.detail.set(detail)
+            elif event == "triggered":
+                self._trigger_event = data
+                if self.sampling is not None and not self.sampling.stopping:
+                    self.sampling.request_stop()
+                self.status.set("已触发")
+                self.detail.set(self._trigger_detail(
+                    data, prefix="已触发，正在停止并接收最后一批样本"))
+                self._sync_controls()
             elif event == "stopped":
                 self._end_frame_timer_resolution()
                 # 接收线程已处理末批并回收子进程，才允许再次启动或关闭窗口。
@@ -2561,12 +2693,26 @@ class App:
                 archive_note = self._flush_archive(final=True)
                 pending_reset = self._pending_reset
                 self._pending_reset = None
+                trigger_event = self._trigger_event
+                self._trigger_event = None
                 if self.closing:
                     self.close()
                     return
                 if pending_reset is not None:
                     note = archive_note or (f"采样异常 · {data}" if data else "")
                     self._start_reset(*pending_reset, note=note)
+                elif trigger_event is not None and not data:
+                    self.status.set("已触发")
+                    detail = self._trigger_detail(trigger_event, prefix="触发停止")
+                    self.detail.set(f"{detail}  {archive_note}" if archive_note else detail)
+                    capture = self.capture
+                    if capture is not None:
+                        bounds = capture.bounds()
+                        if bounds and bounds[0] <= trigger_event.time_us <= bounds[1]:
+                            sample = capture.nearest(trigger_event.time_us, bounds[0], bounds[1])
+                            if sample is not None and sample.sequence == trigger_event.sequence:
+                                self.timeline.select(sample)
+                    self._refresh_device_tab()
                 else:
                     self.status.set("采样异常" if data else "已停止")
                     detail = f"采样异常 · {data}" if data else "采样已停止，可查看或导出已保留样本。"

@@ -9,6 +9,7 @@ from ctypes import wintypes
 from .acquisition import HIGH_RATE_HZ, Capture, Channel, Sample
 from .probe import ProbeInfo, open_sampler
 from .rtt import RTTConfig
+from .trigger import EdgeTrigger
 
 
 BATCH_INTERVAL_US = 16_000  # 约 16 ms 封批，兼顾跨进程传输次数和界面延迟。
@@ -97,10 +98,11 @@ def _run_worker(probe: ProbeInfo, clock_hz: int, channels: tuple[Channel, ...], 
 
 class SamplingProcess:
     def __init__(self, probe: ProbeInfo, clock_hz: int, capture: Capture, messages: queue.SimpleQueue,
-                 rtt: RTTConfig | None = None):
+                 rtt: RTTConfig | None = None, trigger: EdgeTrigger | None = None):
         context = mp.get_context("spawn")
         self._capture = capture
         self._messages = messages
+        self._trigger = trigger
         self._stop = context.Event()
         self._pause = context.Event()
         self._stop_at: float | None = None
@@ -129,6 +131,8 @@ class SamplingProcess:
 
     def start(self):
         try:
+            if self._trigger is not None:
+                self._trigger.reset()
             # Windows 的 spawn 会创建进程并写入启动数据，交给接收线程以免阻塞 Tk。
             threading.Thread(target=self._launch, name="DAP Scope 样本接收", daemon=True).start()
         except Exception:
@@ -155,6 +159,8 @@ class SamplingProcess:
         if sys.platform == "win32":
             _raise_windows_thread_priority()
         error = ""
+        trigger = getattr(self, "_trigger", None)
+        trigger_fired = False
         try:
             while True:
                 if self._stop_at is not None and time.monotonic() - self._stop_at >= STOP_TIMEOUT_S:
@@ -172,8 +178,25 @@ class SamplingProcess:
                 elif event == "rows":
                     # 接收线程直接写环形缓冲，Tk 主线程只读取可视窗口。
                     self._capture.append_batch(data)
+                    if trigger is not None and not trigger_fired and not self.stopping:
+                        hit = trigger.feed_rows(data)
+                        if hit is not None:
+                            trigger_fired = True
+                            self._messages.put(("triggered", hit))
+                            self.request_stop()
                 elif event == "columns":
                     self._capture.append_columns(*data)
+                    if trigger is not None and not trigger_fired and not self.stopping:
+                        sequences, times, _read_us, _missed, columns = data
+                        index = trigger.config.channel
+                        channels = self._capture.channels
+                        if 0 <= index < len(channels) and index < len(columns):
+                            typecode = "d" if channels[index].kind == "f32" else "q"
+                            hit = trigger.feed_columns(sequences, times, columns[index], typecode)
+                            if hit is not None:
+                                trigger_fired = True
+                                self._messages.put(("triggered", hit))
+                                self.request_stop()
                 elif event == "stopped":
                     error = data
                     break

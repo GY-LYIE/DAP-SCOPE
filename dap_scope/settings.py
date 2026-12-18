@@ -8,6 +8,7 @@ from tempfile import NamedTemporaryFile
 from .acquisition import BUFFER_ROWS, MAX_CHANNELS, Channel, RTTField
 from .firmware import FirmwareStamp
 from .theme import DEFAULT_THEME, THEME_KEYS
+from .trigger import TRIGGER_EDGES
 
 
 @dataclass(frozen=True)
@@ -17,6 +18,14 @@ class RTTSettings:
     channel: int = 0
     # None 表示旧配置没有单独保存 RTT 帧字段，由调用方从原共享通道列表迁移。
     fields: tuple[RTTField, ...] | None = None
+
+
+@dataclass(frozen=True)
+class TriggerSettings:
+    enabled: bool = False
+    channel: str = ""
+    edge: str = "rising"
+    threshold: float = 0.0
 
 
 def _settings_path() -> Path:
@@ -245,6 +254,31 @@ def load_rtt_settings(path: Path) -> RTTSettings:
     return RTTSettings(enabled, address, channel, fields)
 
 
+def load_trigger_settings(path: Path) -> TriggerSettings:
+    # 简单触发配置；缺失或字段无效时回退为未启用。
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return TriggerSettings()
+    if not isinstance(raw, dict) or not isinstance(raw.get("trigger"), dict):
+        return TriggerSettings()
+    trigger = raw["trigger"]
+    enabled = trigger.get("enabled")
+    enabled = enabled if isinstance(enabled, bool) else False
+    channel = trigger.get("channel")
+    channel = channel if isinstance(channel, str) else ""
+    edge = trigger.get("edge")
+    edge = edge if edge in TRIGGER_EDGES else "rising"
+    threshold = trigger.get("threshold")
+    if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+        threshold = 0.0
+    else:
+        threshold = float(threshold)
+        if not math.isfinite(threshold):
+            threshold = 0.0
+    return TriggerSettings(enabled, channel, edge, threshold)
+
+
 def load_channel_scales(path: Path) -> dict[str, dict[str, tuple[float, float]]]:
     # 每通道显示缩放按模式与通道名保存；只接受有限数值。
     result = {"variable": {}, "rtt": {}}
@@ -280,11 +314,11 @@ def save_settings(path: Path, channels: list[Channel], firmware: Path | None,
                   buffer_rows: int | None = None, swd_clock_mhz: str | None = None,
                   archive_overflow: bool | None = None, *,
                   history_last_file=_UNSET, history_timebase_us=_UNSET,
-                  channel_scales=_UNSET):
+                  trigger=_UNSET, channel_scales=_UNSET):
     # 同目录临时文件写完后再替换，写入失败时保留上一次完整的配置。
     previous = None
     if (history_last_file is _UNSET or history_timebase_us is _UNSET
-            or channel_scales is _UNSET):
+            or trigger is _UNSET or channel_scales is _UNSET):
         # 其他设置保存时未显式提供历史页字段，保留已保存的值。
         try:
             previous = json.loads(path.read_text(encoding="utf-8"))
@@ -329,6 +363,18 @@ def save_settings(path: Path, channels: list[Channel], firmware: Path | None,
                     data["history_timebase_us"] = saved_timebase
             elif type(history_timebase_us) is int and history_timebase_us > 0:
                 data["history_timebase_us"] = history_timebase_us
+            if trigger is _UNSET:
+                saved_trigger = previous.get("trigger") if isinstance(previous, dict) else None
+                if isinstance(saved_trigger, dict):
+                    data["trigger"] = saved_trigger
+            elif trigger is not None:
+                edge = trigger.edge if trigger.edge in TRIGGER_EDGES else "rising"
+                threshold = float(trigger.threshold)
+                if not math.isfinite(threshold):
+                    threshold = 0.0
+                data["trigger"] = {"enabled": bool(trigger.enabled),
+                                   "channel": str(trigger.channel),
+                                   "edge": edge, "threshold": threshold}
             if channel_scales is _UNSET:
                 saved_scales = previous.get("channel_scales") if isinstance(previous, dict) else None
                 if isinstance(saved_scales, dict):

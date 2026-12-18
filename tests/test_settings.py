@@ -7,10 +7,11 @@ from dap_scope.acquisition import Channel, RTTField
 from dap_scope.firmware import FirmwareStamp
 from dap_scope.settings import (
     DEFAULT_BUFFER_ROWS, DEFAULT_HISTORY_TIMEBASE_US, DEFAULT_SWD_CLOCK_MHZ,
-    RTTSettings, load_archive_overflow, load_buffer_rows, load_channel_scales,
-    load_firmware_stamp, load_history_last_file, load_history_timebase,
-    load_rtt_settings, load_settings, load_skip_delete_confirm, load_swd_clock,
-    load_theme, save_settings,
+    RTTSettings, TriggerSettings, load_archive_overflow, load_buffer_rows,
+    load_channel_scales, load_firmware_stamp, load_history_last_file,
+    load_history_timebase, load_rtt_settings, load_settings,
+    load_skip_delete_confirm, load_swd_clock, load_theme, load_trigger_settings,
+    save_settings,
 )
 
 
@@ -33,6 +34,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(load_history_timebase(self.path), DEFAULT_HISTORY_TIMEBASE_US)
         self.assertEqual(load_swd_clock(self.path), DEFAULT_SWD_CLOCK_MHZ)
         self.assertIsNone(load_firmware_stamp(self.path))
+        self.assertEqual(load_trigger_settings(self.path), TriggerSettings())
         self.assertEqual(load_channel_scales(self.path), {"variable": {}, "rtt": {}})
 
     def test_roundtrip_and_history_preservation(self):
@@ -110,32 +112,37 @@ class SettingsTests(unittest.TestCase):
         self.assertFalse(load_skip_delete_confirm(self.path))
         self.assertFalse(load_archive_overflow(self.path))
 
-    def test_channel_scales_roundtrip_and_preservation(self):
+    def test_trigger_and_channel_scales_roundtrip_and_preservation(self):
         channels = [Channel("ia", 0x20000000, "f32")]
+        trigger = TriggerSettings(True, "ia", "falling", 1.25)
         scales = {"variable": {"ia": (2.0, -0.5)}, "rtt": {"vbus": (0.001, 0.0)}}
-        save_settings(self.path, channels, None, channel_scales=scales)
+        save_settings(self.path, channels, None, trigger=trigger, channel_scales=scales)
+        self.assertEqual(load_trigger_settings(self.path), trigger)
         self.assertEqual(load_channel_scales(self.path), scales)
 
-        # 其他设置保存时未显式传入缩放，保留已保存值。
+        # 其他设置保存时未显式传入触发与缩放，保留已保存值。
         save_settings(self.path, channels, None, theme="classic")
+        self.assertEqual(load_trigger_settings(self.path), trigger)
         self.assertEqual(load_channel_scales(self.path), scales)
 
-        # 显式清除恒等缩放。
-        save_settings(self.path, channels, None,
+        # 显式关闭触发并清除恒等缩放。
+        save_settings(self.path, channels, None, trigger=TriggerSettings(),
                       channel_scales={"variable": {"ia": (1.0, 0.0)}, "rtt": {}})
+        self.assertEqual(load_trigger_settings(self.path), TriggerSettings())
         self.assertEqual(load_channel_scales(self.path), {"variable": {}, "rtt": {}})
 
-    def test_invalid_channel_scale_values_fall_back(self):
+    def test_invalid_trigger_and_scale_values_fall_back(self):
         self.path.write_text(json.dumps({
+            "trigger": {"enabled": "yes", "channel": 7, "edge": "both", "threshold": "x"},
             "channel_scales": {
                 "variable": {"ia": [float("nan"), 0], "bad": [1], "ok": [2, 3]},
                 "rtt": "bad",
             },
         }), encoding="utf-8")
+        self.assertEqual(load_trigger_settings(self.path), TriggerSettings())
         self.assertEqual(load_channel_scales(self.path),
                          {"variable": {"ok": (2.0, 3.0)}, "rtt": {}})
 
-    def test_swd_clock_and_rtt_defaults(self):
         for value, expected in (("0.05", "0.05"), ("20", "20"), ("6.0", "6"),
                                 ("0", None), ("20.1", None), ("nan", None), (None, None)):
             self.path.write_text(json.dumps({"swd_clock_mhz": value}), encoding="utf-8")
