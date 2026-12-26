@@ -13,7 +13,8 @@ TIMEBASE_US = tuple(step * 10 ** power for power in range(11) for step in (1, 2,
 DEFAULT_TIMEBASE_US = 100_000  # 每格默认 100 ms，实时观测从较短窗口开始。
 # 通道列表、实线、图例和游标读数共用同一通道颜色。
 COLORS = ("#007D72", "#245DCE", "#9A5017", "#7B44AE",
-          "#AA3A58", "#21698D", "#647315", "#666C9B", "#276442", "#A23286")
+          "#AA3A58", "#21698D", "#647315", "#666C9B", "#276442", "#A23286",
+          "#C25E00", "#00798C", "#8A6F00", "#C43D2F", "#558B2F", "#9C4F96")
 
 
 def display_value(value, precision=6) -> str:

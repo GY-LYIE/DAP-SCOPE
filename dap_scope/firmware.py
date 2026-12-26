@@ -1,7 +1,7 @@
 import hashlib
 from dataclasses import dataclass
 
-from .acquisition import FORMATS, MAX_CHANNELS, Channel, RTTField
+from .acquisition import FORMATS, MAX_RTT_FIELDS, Channel, RTTField
 
 
 @dataclass(frozen=True)
@@ -288,7 +288,7 @@ def _structure_fields(die, parser):
                if child.tag == "DW_TAG_member"
                and not _attribute(child, "DW_AT_declaration")
                and not _attribute(child, "DW_AT_external")]
-    if not members or len(members) > MAX_CHANNELS:
+    if not members or len(members) > MAX_RTT_FIELDS:
         return None, ""
     fields = []
     names = set()

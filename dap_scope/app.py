@@ -10,8 +10,8 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, font as tk_font, messagebox, ttk
 
-from .acquisition import (FORMATS, MAX_CHANNELS, Capture, Channel, ColumnarCapture, RTTField,
-                          capture_filename, load_csv)
+from .acquisition import (FORMATS, MAX_CHANNELS, MAX_RTT_FIELDS, Capture, Channel, ColumnarCapture,
+                          RTTField, capture_filename, load_csv)
 from .device_details import DeviceDetails, read_device_details
 from .firmware import (find_symbol_address, firmware_stamp, load_frame_structures, load_symbols,
                        relink_channels)
@@ -185,7 +185,7 @@ class App:
         self._history_sample_view = (0, 0, 0)
         self._rendered_history_cursor = None
         self._edit_buttons = []
-        self._scale_buttons = []
+        self._name_tooltip = None
         self._sync_firmware_on_load()
         self._layout()
         if self._firmware_warning:
@@ -523,6 +523,7 @@ class App:
         canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
 
     def _scroll_channels(self, event):
+        self._hide_name_tooltip()
         self._scroll_canvas_with_wheel(self.channel_canvas, self.channel_rows, event)
         return "break"
 
@@ -1136,9 +1137,8 @@ class App:
         shown_key = (rtt_enabled, channels)
         if shown_key != self._shown_channels:
             self._show_channels(channels, rtt_enabled)
+        self._apply_channel_scales(rtt_enabled)
         for button in self._edit_buttons:
-            button.configure(state="normal" if editable else "disabled")
-        for button, _name in self._scale_buttons:
             button.configure(state="normal" if editable else "disabled")
         self.trigger_button.configure(state="normal" if idle else "disabled")
         self.firmware_button.configure(
@@ -1146,7 +1146,7 @@ class App:
         self.change_firmware_button.configure(
             state="normal" if editable and self.firmware_path else "disabled")
         self.rtt_add_button.configure(
-            state="normal" if editable and len(self.rtt_fields) < MAX_CHANNELS else "disabled")
+            state="normal" if editable and len(self.rtt_fields) < MAX_RTT_FIELDS else "disabled")
         self.rtt_match_button.configure(state="normal" if editable else "disabled")
         self.rtt_firmware_button.configure(
             text="更换固件" if self.firmware_path else "选择固件",
@@ -1163,11 +1163,11 @@ class App:
         self.timeline.channels = channels
         hidden = self._active_hidden_channels()
         hidden &= {channel.name for channel in channels}
-        self.channel_count.configure(text=f"{len(channels)} / {MAX_CHANNELS}")
+        limit = MAX_RTT_FIELDS if rtt_mode else MAX_CHANNELS
+        self.channel_count.configure(text=f"{len(channels)} / {limit}")
+        self._hide_name_tooltip()
         self._edit_buttons.clear()
-        self._scale_buttons.clear()
         self._channel_vars.clear()
-        scale_map = self._active_scale_map(rtt_mode)
         for child in self.channel_rows.winfo_children():
             child.destroy()
         theme = self.theme
@@ -1187,12 +1187,6 @@ class App:
                 else (lambda i=index: self.edit_channel(index=i)))
             button.pack(side="right", padx=(4, 5), pady=2)
             self._edit_buttons.append(button)
-            scale_button = RoundedButton(
-                row, text="缩放", width=4, theme=theme, takefocus=0,
-                style="Selected.TButton" if channel.name in scale_map else "Small.TButton",
-                command=lambda n=channel.name, m=rtt_mode: self.edit_channel_scale(n, rtt_mode=m))
-            scale_button.pack(side="right", padx=(4, 0), pady=2)
-            self._scale_buttons.append((scale_button, channel.name))
             if rtt_mode:
                 label(row, channel.kind, 8, "muted").pack(side="right", padx=(2, 0))
             visible = tk.BooleanVar(value=channel.name not in hidden)
@@ -1205,9 +1199,18 @@ class App:
             check.pack(side="left", padx=(3, 0))
             texts = themed_frame(row, theme, "card")
             texts.pack(side="left", fill="x", expand=True)
-            name = channel.name if len(channel.name) < 20 else channel.name[:19] + "…"
+            truncated = len(channel.name) >= 20
+            name = channel.name[:19] + "…" if truncated else channel.name
             # 默认只显示名称；RTT 字段额外在右侧显示数据类型，完整设置在「编辑」中查看。
-            label(texts, name, 9, color=COLORS[index], bold=True, anchor="w").pack(fill="x", padx=2)
+            name_label = label(texts, name, 9, color=COLORS[index], bold=True, anchor="w")
+            name_label.pack(fill="x", padx=2)
+            if truncated:
+                name_label.bind("<Enter>", lambda event, n=channel.name, c=COLORS[index]:
+                                self._show_name_tooltip(n, event.x_root, event.y_root, c))
+                name_label.bind("<Leave>", lambda _event: self._hide_name_tooltip())
+                name_label.bind("<ButtonPress>", lambda _event: self._hide_name_tooltip())
+            name_label.bind("<Button-3>", lambda _event, n=channel.name:
+                            self._copy_channel_name(n))
             # 除「编辑」按钮外，整行任意位置点击都可切换该通道的显示状态。
             for widget in (row, color_strip, check, texts, *texts.winfo_children()):
                 widget.configure(cursor="hand2")
@@ -1223,9 +1226,6 @@ class App:
             rtt_mode = self._rtt_enabled()
         return "rtt" if rtt_mode else "variable"
 
-    def _active_scale_map(self, rtt_mode=None):
-        return self.channel_scales.get(self._scale_mode(rtt_mode), {})
-
     def _apply_channel_scales(self, rtt_mode=None):
         mode = self._scale_mode(rtt_mode)
         mapping = self.channel_scales.get(mode, {})
@@ -1233,12 +1233,47 @@ class App:
         self.timeline.set_scales({index: mapping[channel.name]
                                   for index, channel in enumerate(channels)
                                   if channel.name in mapping})
-        for button, name in self._scale_buttons:
+
+    def _show_name_tooltip(self, name, x_root, y_root, color=None):
+        self._hide_name_tooltip()
+        tooltip = tk.Toplevel(self.root)
+        tooltip.overrideredirect(True)
+        try:
+            tooltip.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        border = color or self.theme.border
+        tooltip.configure(bg=border)
+        content = tk.Label(tooltip, text=name, font=(FONT, 9), bg=self.theme.card,
+                           fg=self.theme.ink, justify="left", anchor="w", wraplength=360,
+                           padx=9, pady=5)
+        content.pack(padx=1, pady=1)
+        tooltip.update_idletasks()
+        width, height = tooltip.winfo_reqwidth(), tooltip.winfo_reqheight()
+        x = x_root + 12
+        y = y_root + 18
+        if x + width > self.root.winfo_screenwidth():
+            x = max(0, x_root - width - 12)
+        if y + height > self.root.winfo_screenheight():
+            y = max(0, y_root - height - 12)
+        tooltip.geometry(f"+{x}+{y}")
+        self._name_tooltip = tooltip
+
+    def _hide_name_tooltip(self):
+        tooltip = self._name_tooltip
+        self._name_tooltip = None
+        if tooltip is not None:
             try:
-                active = name in mapping and mapping[name] != (1.0, 0.0)
-                button.configure(style="Selected.TButton" if active else "Small.TButton")
+                tooltip.destroy()
             except tk.TclError:
                 pass
+
+    def _copy_channel_name(self, name):
+        self._hide_name_tooltip()
+        self.root.clipboard_clear()
+        self.root.clipboard_append(name)
+        self.detail.set(f"已复制通道名：{name}")
+        return "break"
 
     def _click_channel_row(self, name, variable):
         variable.set(not variable.get())
@@ -1409,6 +1444,7 @@ class App:
         old = self.theme
         if new.key == old.key:
             return
+        self._hide_name_tooltip()
         self.theme = new
         self.theme_key = new.key
         self.root.dap_theme = new
@@ -1542,7 +1578,7 @@ class App:
         self._firmware_warning = ""
         messagebox.showwarning("通道地址已更新", warning, parent=self.root)
 
-    def _save_channel_list(self, channels, window, *, scale_rename=None):
+    def _save_channel_list(self, channels, window, *, scale_rename=None, scale_update=None):
         candidate = {key: dict(value) for key, value in self.channel_scales.items()
                      if isinstance(value, dict)}
         mapping = dict(candidate.get("variable", {}))
@@ -1550,6 +1586,12 @@ class App:
             old_name, new_name = scale_rename
             if old_name in mapping:
                 mapping[new_name] = mapping.pop(old_name)
+        if scale_update is not None:
+            name, gain, offset = scale_update
+            if gain == 1.0 and offset == 0.0:
+                mapping.pop(name, None)
+            else:
+                mapping[name] = (gain, offset)
         names = {channel.name for channel in channels}
         mapping = {name: pair for name, pair in mapping.items() if name in names}
         if mapping:
@@ -1572,9 +1614,44 @@ class App:
         self._sync_controls()
         return True
 
+    def _scale_editor(self, parent, mode, name):
+        gain, offset = self.channel_scales.get(mode, {}).get(name, (1.0, 0.0))
+        gain_var = tk.StringVar(value=f"{gain:g}")
+        offset_var = tk.StringVar(value=f"{offset:g}")
+        label(parent, "显示缩放", 10, bold=True, anchor="w").pack(fill="x", padx=16, pady=(12, 0))
+        label(parent, "显示值 = 原始值 × 增益 + 偏移，仅影响波形与游标读数。",
+              8, "muted", anchor="w", justify="left").pack(fill="x", padx=16, pady=(2, 4))
+        form = themed_frame(parent, self.theme, "card")
+        form.pack(fill="x", padx=16)
+        form.columnconfigure(1, weight=1)
+        form.columnconfigure(3, weight=1)
+        label(form, "增益", 9, "muted").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        ttk.Entry(form, textvariable=gain_var, width=10, font=(FONT, 10)).grid(
+            row=0, column=1, sticky="ew", padx=(0, 12))
+        label(form, "偏移", 9, "muted").grid(row=0, column=2, sticky="w", padx=(0, 6))
+        ttk.Entry(form, textvariable=offset_var, width=10, font=(FONT, 10)).grid(
+            row=0, column=3, sticky="ew")
+        RoundedButton(parent, text="恢复默认", style="Small.TButton", width=8,
+                      theme=self.theme, takefocus=0,
+                      command=lambda: (gain_var.set("1"), offset_var.set("0"))).pack(
+            anchor="e", padx=16, pady=(4, 0))
+        return gain_var, offset_var
+
+    def _read_scale_inputs(self, gain_var, offset_var, parent):
+        try:
+            gain = float(gain_var.get().strip())
+            offset = float(offset_var.get().strip())
+        except ValueError:
+            messagebox.showerror("缩放设置", "增益和偏移必须是有限数值。", parent=parent)
+            return None
+        if not (isfinite(gain) and isfinite(offset)):
+            messagebox.showerror("缩放设置", "增益和偏移必须是有限数值。", parent=parent)
+            return None
+        return gain, offset
+
     def edit_channel(self, *, index=None, symbol=None):
         original = self.channels[index] if index is not None else None
-        window = self._dialog("编辑通道" if original else "添加通道")
+        window = self._dialog("编辑通道" if original else "添加通道", 400, 390 if original else 260)
         if original:
             defaults = (original.name, f"0x{original.address:08X}", original.kind)
             kinds = tuple(FORMATS)
@@ -1591,6 +1668,9 @@ class App:
             field.pack(fill="x", padx=16)
             if i == 0:
                 field.focus_set()
+        gain_var = offset_var = None
+        if original:
+            gain_var, offset_var = self._scale_editor(window, "variable", original.name)
         bar = themed_frame(window, self.theme, "card")
         bar.pack(fill="x", padx=16, pady=10)
 
@@ -1608,6 +1688,12 @@ class App:
             except ValueError as exc:
                 messagebox.showerror("通道设置", str(exc), parent=window)
                 return
+            scale_update = None
+            if original:
+                scale = self._read_scale_inputs(gain_var, offset_var, window)
+                if scale is None:
+                    return
+                scale_update = (channel.name, scale[0], scale[1])
             # 成功写盘后再切换界面配置，避免保存失败造成重启时找不到变更。
             channels = self.channels.copy()
             rename = None
@@ -1617,7 +1703,8 @@ class App:
                 channels[index] = channel
                 if original.name != channel.name:
                     rename = (original.name, channel.name)
-            if self._save_channel_list(channels, window, scale_rename=rename) and index is None:
+            if (self._save_channel_list(channels, window, scale_rename=rename,
+                                        scale_update=scale_update) and index is None):
                 self.root.after_idle(lambda: self.channel_canvas.yview_moveto(1))
 
         def remove():
@@ -1632,7 +1719,7 @@ class App:
                           takefocus=0, command=remove).pack(side="left")
         window.bind("<Return>", lambda _event: save())
 
-    def _apply_rtt_fields(self, fields, parent=None, *, scale_rename=None):
+    def _apply_rtt_fields(self, fields, parent=None, *, scale_rename=None, scale_update=None):
         rtt = self._current_rtt_settings()
         settings = RTTSettings(rtt.enabled, rtt.address, rtt.channel, tuple(fields))
         candidate = {key: dict(value) for key, value in self.channel_scales.items()
@@ -1642,6 +1729,12 @@ class App:
             old_name, new_name = scale_rename
             if old_name in mapping:
                 mapping[new_name] = mapping.pop(old_name)
+        if scale_update is not None:
+            name, gain, offset = scale_update
+            if gain == 1.0 and offset == 0.0:
+                mapping.pop(name, None)
+            else:
+                mapping[name] = (gain, offset)
         names = {field.name for field in fields}
         mapping = {name: pair for name, pair in mapping.items() if name in names}
         if mapping:
@@ -1662,8 +1755,9 @@ class App:
         self.settings_error = ""
         return True
 
-    def _save_rtt_fields(self, fields, window, *, scale_rename=None):
-        if not self._apply_rtt_fields(fields, window, scale_rename=scale_rename):
+    def _save_rtt_fields(self, fields, window, *, scale_rename=None, scale_update=None):
+        if not self._apply_rtt_fields(fields, window, scale_rename=scale_rename,
+                                      scale_update=scale_update):
             return False
         window.destroy()
         self._sync_controls()
@@ -1730,7 +1824,7 @@ class App:
         if not scan.structures:
             message = ("未在当前固件的 DWARF 调试信息中找到可用帧结构体。\n\n"
                        "结构体需满足：字段为受支持的标量类型（u8/i8/u16/i16/u32/i32/f32）、"
-                       "字段数 1–10、成员之间和末尾均无对齐填充（建议使用 #pragma pack(1)），"
+                       "字段数 1–16、成员之间和末尾均无对齐填充（建议使用 #pragma pack(1)），"
                        "且不含数组、位域或嵌套结构体。也可以继续使用「添加字段」手动配置。")
             if scan.rejected:
                 details = "\n".join(f"· {name}：{reason}" for name, reason in scan.rejected[:6])
@@ -1892,8 +1986,11 @@ class App:
     def edit_rtt_field(self, *, index=None):
         if self.sampling is not None or self.reading_device or self.scanning or self.closing:
             return
+        if index is None and len(self.rtt_fields) >= MAX_RTT_FIELDS:
+            return
         original = self.rtt_fields[index] if index is not None else None
-        window = self._dialog("编辑 RTT 字段" if original else "添加 RTT 字段", 400, 245)
+        window = self._dialog("编辑 RTT 字段" if original else "添加 RTT 字段",
+                              400, 370 if original else 245)
         defaults = (original.name if original else "", original.kind if original else "f32")
         fields = [tk.StringVar(value=value) for value in defaults]
         kinds = tuple(FORMATS)
@@ -1907,6 +2004,9 @@ class App:
                 field.focus_set()
         label(window, "字段顺序从上到下即帧内字节顺序；RTT 不使用 RAM 地址。", 8, "muted",
               anchor="w", justify="left").pack(fill="x", padx=16, pady=(8, 0))
+        gain_var = offset_var = None
+        if original:
+            gain_var, offset_var = self._scale_editor(window, "rtt", original.name)
         bar = themed_frame(window, self.theme, "card")
         bar.pack(fill="x", padx=16, pady=10)
 
@@ -1918,6 +2018,12 @@ class App:
             except ValueError as exc:
                 messagebox.showerror("RTT 字段设置", str(exc), parent=window)
                 return
+            scale_update = None
+            if original:
+                scale = self._read_scale_inputs(gain_var, offset_var, window)
+                if scale is None:
+                    return
+                scale_update = (field.name, scale[0], scale[1])
             updated = self.rtt_fields.copy()
             rename = None
             if index is None:
@@ -1926,7 +2032,8 @@ class App:
                 updated[index] = field
                 if original.name != field.name:
                     rename = (original.name, field.name)
-            if self._save_rtt_fields(updated, window, scale_rename=rename) and index is None:
+            if (self._save_rtt_fields(updated, window, scale_rename=rename,
+                                      scale_update=scale_update) and index is None):
                 self.root.after_idle(lambda: self.channel_canvas.yview_moveto(1))
 
         def remove():
@@ -1953,70 +2060,6 @@ class App:
             RoundedButton(bar, text="移除字段", theme=self.theme, takefocus=0,
                           command=remove).pack(side="left", padx=(0, 4))
         window.bind("<Return>", lambda _event: save())
-
-    def edit_channel_scale(self, name, *, rtt_mode=None):
-        if self.sampling is not None or self.reading_device or self.scanning or self.closing:
-            return
-        mode = self._scale_mode(rtt_mode)
-        gain, offset = self.channel_scales.get(mode, {}).get(name, (1.0, 0.0))
-        window = self._dialog(f"通道缩放 · {name}", 380, 240)
-        content = themed_frame(window, self.theme, "card")
-        content.pack(fill="both", expand=True, padx=18, pady=14)
-        label(content, "显示值 = 原始值 × 增益 + 偏移", 9, "muted", anchor="w").pack(fill="x", pady=(0, 8))
-        form = themed_frame(content, self.theme, "card")
-        form.pack(fill="x")
-        form.columnconfigure(1, weight=1)
-        label(form, "增益", 9, "muted").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=(0, 6))
-        gain_var = tk.StringVar(value=f"{gain:g}")
-        gain_entry = ttk.Entry(form, textvariable=gain_var, font=(FONT, 10))
-        gain_entry.grid(row=0, column=1, sticky="ew", pady=(0, 6))
-        label(form, "偏移", 9, "muted").grid(row=1, column=0, sticky="w", padx=(0, 8))
-        offset_var = tk.StringVar(value=f"{offset:g}")
-        offset_entry = ttk.Entry(form, textvariable=offset_var, font=(FONT, 10))
-        offset_entry.grid(row=1, column=1, sticky="ew")
-        label(content, "仅影响波形显示与游标读数，样本表与 CSV 仍保留原始值。",
-              9, "muted", anchor="w", justify="left", wraplength=330).pack(fill="x", pady=(12, 0))
-        bar = themed_frame(window, self.theme, "card")
-        bar.pack(fill="x", padx=18, pady=(0, 14), side="bottom")
-
-        def save():
-            try:
-                new_gain = float(gain_var.get().strip())
-                new_offset = float(offset_var.get().strip())
-            except ValueError:
-                messagebox.showerror("缩放设置", "增益和偏移必须是有限数值。", parent=window)
-                return
-            if not (isfinite(new_gain) and isfinite(new_offset)):
-                messagebox.showerror("缩放设置", "增益和偏移必须是有限数值。", parent=window)
-                return
-            candidate = {key: dict(value) for key, value in self.channel_scales.items()}
-            mode_map = candidate.setdefault(mode, {})
-            if new_gain == 1.0 and new_offset == 0.0:
-                mode_map.pop(name, None)
-            else:
-                mode_map[name] = (new_gain, new_offset)
-            if not mode_map:
-                candidate.pop(mode, None)
-            if not self._persist_display_settings(trigger=self.trigger_settings,
-                                                   channel_scales=candidate, parent=window,
-                                                   error_title="无法保存缩放设置"):
-                return
-            self.channel_scales = candidate
-            window.destroy()
-            self._apply_channel_scales(rtt_mode)
-
-        def reset():
-            gain_var.set("1")
-            offset_var.set("0")
-            save()
-
-        RoundedButton(bar, text="保存", style="Primary.TButton", theme=self.theme,
-                      takefocus=0, command=save).pack(side="right")
-        RoundedButton(bar, text="恢复默认", theme=self.theme, takefocus=0,
-                      command=reset).pack(side="left")
-        window.bind("<Return>", lambda _event: save())
-        gain_entry.focus_set()
-        gain_entry.selection_range(0, "end")
 
     def open_trigger_dialog(self):
         if self.sampling is not None or self.reading_device or self.scanning or self.closing:
@@ -2515,6 +2558,7 @@ class App:
 
     def close(self):
         self.closing = True
+        self._hide_name_tooltip()
         if self._history_load_cancel is not None:
             self._history_load_cancel.set()
         self._persist_rtt_settings()

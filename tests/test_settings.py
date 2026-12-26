@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from dap_scope.acquisition import Channel, RTTField
+from dap_scope.acquisition import MAX_CHANNELS, MAX_RTT_FIELDS, Channel, RTTField
 from dap_scope.firmware import FirmwareStamp
 from dap_scope.settings import (
     DEFAULT_BUFFER_ROWS, DEFAULT_HISTORY_TIMEBASE_US, DEFAULT_SWD_CLOCK_MHZ,
@@ -111,6 +111,34 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(load_history_timebase(self.path), DEFAULT_HISTORY_TIMEBASE_US)
         self.assertFalse(load_skip_delete_confirm(self.path))
         self.assertFalse(load_archive_overflow(self.path))
+
+    def test_channels_allow_up_to_sixteen(self):
+        channels = [Channel(f"v{index}", 0x20000000 + index * 4, "f32")
+                    for index in range(MAX_CHANNELS)]
+        save_settings(self.path, channels, None)
+        self.assertEqual(load_settings(self.path), (channels, None))
+
+        self.path.write_text(json.dumps({
+            "firmware": None,
+            "channels": [{"name": f"v{index}", "kind": "f32", "address": 0x20000000 + index * 4}
+                         for index in range(MAX_CHANNELS + 1)],
+        }), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            load_settings(self.path)
+
+    def test_rtt_fields_allow_up_to_sixteen(self):
+        fields = tuple(RTTField(f"v{index}", "f32") for index in range(MAX_RTT_FIELDS))
+        rtt = RTTSettings(True, None, 0, fields)
+        save_settings(self.path, [], None, rtt=rtt)
+        self.assertEqual(load_rtt_settings(self.path), rtt)
+
+        self.path.write_text(json.dumps({
+            "rtt": {"enabled": True, "fields": [
+                {"name": f"v{index}", "kind": "f32"}
+                for index in range(MAX_RTT_FIELDS + 1)
+            ]},
+        }), encoding="utf-8")
+        self.assertEqual(load_rtt_settings(self.path).fields, ())
 
     def test_trigger_and_channel_scales_roundtrip_and_preservation(self):
         channels = [Channel("ia", 0x20000000, "f32")]

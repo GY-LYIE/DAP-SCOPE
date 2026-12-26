@@ -173,6 +173,17 @@ class RTTReaderTests(unittest.TestCase):
         self.assertEqual([sample.values for sample in capture.snapshot()],
                          [(float(a), float(b), c) for a, b, c in rows])
 
+    def test_sixteen_field_frame_decodes(self):
+        channels = tuple(Channel(f"v{index}", 0, "f32") for index in range(16))
+        rows = [tuple(float(index + offset) for index in range(16)) for offset in range(2)]
+        raw = pack_frames(rows, channels)
+        stop = threading.Event()
+        stream = ChunkStream([raw], size=256, stop=stop)
+        capture = Capture(channels, None, "cmsis-dap-rtt", maxlen=10)
+        RTTReader(stream, channels).run(capture, stop)
+        self.assertEqual(capture.stats().count, 2)
+        self.assertEqual([sample.values for sample in capture.snapshot()], rows)
+
     def test_drain_reads_merges_chunks_before_timestamping(self):
         channels = (Channel("a", 0, "f32"),)
         first = pack_frames([(1.0,)] * 4, channels)

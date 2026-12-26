@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from .acquisition import BUFFER_ROWS, MAX_CHANNELS, Channel, RTTField
+from .acquisition import BUFFER_ROWS, MAX_CHANNELS, MAX_RTT_FIELDS, Channel, RTTField
 from .firmware import FirmwareStamp
 from .theme import DEFAULT_THEME, THEME_KEYS
 from .trigger import TRIGGER_EDGES
@@ -234,7 +234,7 @@ def load_rtt_settings(path: Path) -> RTTSettings:
     if raw_fields is not None:
         parsed = []
         try:
-            if not isinstance(raw_fields, list) or len(raw_fields) > MAX_CHANNELS:
+            if not isinstance(raw_fields, list) or len(raw_fields) > MAX_RTT_FIELDS:
                 raise ValueError
             names = set()
             for item in raw_fields:

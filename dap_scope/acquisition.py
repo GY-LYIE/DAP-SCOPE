@@ -21,8 +21,9 @@ FORMATS = {
     "u32": struct.Struct("<I"), "i32": struct.Struct("<i"),
     "f32": struct.Struct("<f"),
 }
-# 保持 8 路常用配置，并允许直接测试 10 路采样。
-MAX_CHANNELS = 10
+# 变量采样通道与 RTT 帧字段各自独立支持最多 16 个。
+MAX_CHANNELS = 16
+MAX_RTT_FIELDS = 16
 BUFFER_ROWS = 200_000
 HIGH_RATE_HZ = 2000  # 定速达到 2 kHz 时启用忙等和采样子进程优先级设置。
 Value = int | float | None
