@@ -149,6 +149,9 @@ class App:
         root.bind("<<ScopeFrameReady>>", self._render_live_frame)
         # 点击标签、面板和按钮等非输入区域时释放输入框焦点，避免光标一直停留。
         root.bind("<ButtonPress-1>", self._blur_inputs_on_click, add="+")
+        # 窗口最小化或切换到其他程序时关闭通道名悬浮浮层，避免残留在其他窗口上方。
+        root.bind("<FocusOut>", self._on_app_focus_out, add="+")
+        root.bind("<Unmap>", self._on_app_unmap, add="+")
         self._frame_timer_api = None
         self._rendered_cursor = None
         self._shown_channels = None
@@ -186,6 +189,7 @@ class App:
         self._rendered_history_cursor = None
         self._edit_buttons = []
         self._name_tooltip = None
+        self._name_tooltip_edit_box = None
         self._sync_firmware_on_load()
         self._layout()
         if self._firmware_warning:
@@ -290,9 +294,10 @@ class App:
         # 页签放在标题与状态之间，完全使用现有标题栏高度。
         navigation = themed_frame(banner, theme, "banner_bg")
         navigation.pack(side="left", padx=(15, 0))
-        self._page = tk.StringVar(value="scope")
+        self._page = tk.StringVar(value="rtt" if self._rtt_enabled() else "scope")
         self._nav_buttons = {}
-        for value, title in (("scope", "变量采样"), ("history", "曲线重绘"), ("device", "设备详情")):
+        for value, title in (("scope", "变量采样"), ("rtt", "RTT 读取"),
+                             ("history", "曲线重绘"), ("device", "设备详情")):
             button = RoundedButton(navigation, text=title, style="Header.TButton", theme=theme,
                                    takefocus=0, command=lambda page=value: self._switch_page_to(page))
             button.pack(side="left", padx=(0, 4))
@@ -322,40 +327,72 @@ class App:
         footer.pack(fill="x", padx=18, pady=(0, 8))
         label(footer, color="muted", textvariable=self.detail, anchor="w").pack(fill="x")
 
+    def _active_mode_page(self):
+        return "rtt" if self._rtt_enabled() else "scope"
+
+    def _can_switch_page(self, page):
+        if page in ("scope", "rtt") and page != self._active_mode_page():
+            if self.sampling is not None or self.scanning or self.reading_device or self._resetting or self.closing:
+                return False
+        return True
+
     def _switch_page_to(self, page):
+        if not self._can_switch_page(page):
+            return
         self._page.set(page)
         self._switch_page()
 
     def _update_nav_buttons(self):
         page = self._page.get()
+        active = self._active_mode_page()
+        idle = (self.sampling is None and not self.scanning and not self.reading_device
+                and not self._resetting and not self.closing)
         for value, button in getattr(self, "_nav_buttons", {}).items():
-            button.configure(style="Header.Selected.TButton" if value == page else "Header.TButton")
+            state = "normal"
+            if value in ("scope", "rtt") and not idle and value != active:
+                state = "disabled"
+            button.configure(style="Header.Selected.TButton" if value == page else "Header.TButton",
+                             state=state)
 
     def _switch_page(self):
         page = self._page.get()
         self._update_nav_buttons()
-        for name, frame in (("scope", self.scope_page), ("history", self.history_tab), ("device", self.device_tab)):
-            if name == page:
-                frame.grid(row=0, column=1, sticky="nsew")
-            else:
-                frame.grid_remove()
-        # 曲线重绘页用历史数据列表替换采样设置与通道侧栏。
-        if page == "history":
-            self.sidebar.grid_remove()
-        else:
+        sampling_page = page in ("scope", "rtt")
+        if sampling_page:
+            self.scope_page.grid(row=0, column=1, sticky="nsew")
+            self.history_tab.grid_remove()
+            self.device_tab.grid_remove()
             self.sidebar.grid(row=0, column=0, sticky="ns", padx=(0, 12))
-        if page == "device":
-            self._refresh_device_tab()
-        elif page == "history":
-            self._refresh_history_files()
-            self._restore_history_last_file()
+            desired = RTT_MODE if page == "rtt" else "变量采样"
+            if self.mode.get() != desired:
+                self.mode.set(desired)
+                self._apply_rtt_visibility()
+                self._sync_controls()
+                self._persist_rtt_settings()
+        else:
+            self.scope_page.grid_remove()
+            self.sidebar.grid_remove()
+            if page == "history":
+                self.history_tab.grid(row=0, column=1, sticky="nsew")
+                self.device_tab.grid_remove()
+                self._refresh_history_files()
+                self._restore_history_last_file()
+            else:
+                self.history_tab.grid_remove()
+                self.device_tab.grid(row=0, column=1, sticky="nsew")
+                self._refresh_device_tab()
         self._request_frame()
 
     def _cycle_page(self, _event):
-        order = ("scope", "history", "device")
-        index = order.index(self._page.get())
-        self._page.set(order[(index + 1) % len(order)])
-        self._switch_page()
+        order = ("scope", "rtt", "history", "device")
+        current = self._page.get()
+        index = order.index(current)
+        for step in range(1, len(order) + 1):
+            candidate = order[(index + step) % len(order)]
+            if self._can_switch_page(candidate):
+                self._page.set(candidate)
+                self._switch_page()
+                break
         return "break"
 
     def _panel(self, parent):
@@ -369,17 +406,13 @@ class App:
         content.pack(fill="x", padx=12, pady=11)
         content.columnconfigure(0, weight=1, uniform="connection_columns")
         content.columnconfigure(1, weight=1, uniform="connection_columns")
-        # 标题行右侧直接放置读取方式，避免再占一整行，让通道列表获得更多高度。
+        # 变量采样与 RTT 读取各占一个页签，侧栏标题随当前页签切换。
         header = themed_frame(content, theme, "card")
         header.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
-        label(header, "采样设置", 12, bold=True).pack(side="left")
-        self.mode_combo = ttk.Combobox(header, textvariable=self.mode, values=("变量采样", RTT_MODE),
-                                       state="readonly", width=9, font=(FONT, 9))
-        self.mode_combo.pack(side="right")
-        self.mode_combo.bind("<<ComboboxSelected>>", self._mode_selected)
+        self.connection_title = label(header, "采样设置", 12, bold=True)
+        self.connection_title.pack(side="left")
         # ttk 下拉选中后会把整段文字留在选中状态，统一由类绑定清除高亮。
         self.root.bind_class("TCombobox", "<<ComboboxSelected>>", self._clear_combo_selection, add="+")
-        label(header, "读取方式", 9, "muted").pack(side="right", padx=(0, 5))
         # 探针选择与扫描同行排列，使用内联标签压缩纵向空间。
         probe_row = themed_frame(content, theme, "card")
         probe_row.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 6))
@@ -1076,7 +1109,7 @@ class App:
         editable = not busy and not self.closing
         rtt_enabled = self._rtt_enabled()
         selected = self._selected_probe()
-        self.mode_combo.configure(state="readonly" if idle else "disabled")
+        self._update_nav_buttons()
         self.probe_combo.configure(state="readonly" if idle else "disabled")
         self.scan_button.configure(state="normal" if idle else "disabled")
         clock_options = self._clock_options.get(selected.key) if selected else None
@@ -1133,7 +1166,7 @@ class App:
         self.device_feedback.configure(text=feedback)
         channels = self._display_channels()
         variable_channels = tuple(self.channels)
-        # 开始、连接成功、停止都会切换控件状态，只在当前列表或读取方式变动时重建行。
+        # 开始、连接成功、停止都会切换控件状态，只在当前列表或读取页签变动时重建行。
         shown_key = (rtt_enabled, channels)
         if shown_key != self._shown_channels:
             self._show_channels(channels, rtt_enabled)
@@ -1204,11 +1237,13 @@ class App:
             # 默认只显示名称；RTT 字段额外在右侧显示数据类型，完整设置在「编辑」中查看。
             name_label = label(texts, name, 9, color=COLORS[index], bold=True, anchor="w")
             name_label.pack(fill="x", padx=2)
-            if truncated:
-                name_label.bind("<Enter>", lambda event, n=channel.name, c=COLORS[index]:
-                                self._show_name_tooltip(n, event.x_root, event.y_root, c))
-                name_label.bind("<Leave>", lambda _event: self._hide_name_tooltip())
-                name_label.bind("<ButtonPress>", lambda _event: self._hide_name_tooltip())
+            name_label.bind(
+                "<Enter>",
+                lambda event, n=channel.name, c=COLORS[index], l=name_label, b=button, r=row, v=visible:
+                self._show_name_tooltip(
+                    n, c, l, b, r,
+                    toggle=lambda name=n, visible=v: self._click_channel_row(name, visible)))
+            name_label.bind("<ButtonPress>", lambda _event: self._hide_name_tooltip())
             name_label.bind("<Button-3>", lambda _event, n=channel.name:
                             self._copy_channel_name(n))
             # 除「编辑」按钮外，整行任意位置点击都可切换该通道的显示状态。
@@ -1234,8 +1269,14 @@ class App:
                                   for index, channel in enumerate(channels)
                                   if channel.name in mapping})
 
-    def _show_name_tooltip(self, name, x_root, y_root, color=None):
+    def _show_name_tooltip(self, name, color, name_label, edit_button, row, *, toggle=None):
+        # 浮层与通道名区域重合：左对齐原名称，右侧覆盖到编辑按钮，悬停编辑按钮时立即关闭。
         self._hide_name_tooltip()
+        left = name_label.winfo_rootx()
+        top = row.winfo_rooty()
+        row_height = row.winfo_height()
+        right = edit_button.winfo_rootx() + edit_button.winfo_width() + 5
+        width = max(80, right - left)
         tooltip = tk.Toplevel(self.root)
         tooltip.overrideredirect(True)
         try:
@@ -1245,23 +1286,61 @@ class App:
         border = color or self.theme.border
         tooltip.configure(bg=border)
         content = tk.Label(tooltip, text=name, font=(FONT, 9), bg=self.theme.card,
-                           fg=self.theme.ink, justify="left", anchor="w", wraplength=360,
-                           padx=9, pady=5)
-        content.pack(padx=1, pady=1)
+                           fg=self.theme.ink, justify="left", anchor="w",
+                           wraplength=max(60, width - 8), padx=2, pady=2)
+        content.pack(padx=1, pady=1, fill="both", expand=True)
         tooltip.update_idletasks()
-        width, height = tooltip.winfo_reqwidth(), tooltip.winfo_reqheight()
-        x = x_root + 12
-        y = y_root + 18
-        if x + width > self.root.winfo_screenwidth():
-            x = max(0, x_root - width - 12)
-        if y + height > self.root.winfo_screenheight():
-            y = max(0, y_root - height - 12)
-        tooltip.geometry(f"+{x}+{y}")
+        height = max(row_height, tooltip.winfo_reqheight())
+        x = max(0, min(left, self.root.winfo_screenwidth() - width))
+        y = top + (row_height - height) // 2
+        y = max(0, min(y, self.root.winfo_screenheight() - height))
+        tooltip.geometry(f"{width}x{height}+{x}+{y}")
         self._name_tooltip = tooltip
+        self._name_tooltip_edit_box = (
+            edit_button.winfo_rootx(), edit_button.winfo_rooty(),
+            edit_button.winfo_rootx() + edit_button.winfo_width(),
+            edit_button.winfo_rooty() + edit_button.winfo_height(),
+        )
+        # 子控件事件会沿 bindtag 冒泡到顶层窗口，只在顶层绑定避免重复触发。
+        tooltip.bind("<Leave>", lambda _event: self._hide_name_tooltip())
+        tooltip.bind("<Motion>", self._name_tooltip_motion)
+        # 浮层自身若获得焦点，切换其他程序时 FocusOut 不会经过主窗口路径。
+        tooltip.bind("<FocusOut>", self._on_app_focus_out, add="+")
+        if toggle is not None:
+            def click(_event):
+                # 点击只执行原操作，不关闭浮层；鼠标不移开时保持显示。
+                toggle()
+                return "break"
+            tooltip.bind("<Button-1>", click)
+        tooltip.bind("<Button-3>", lambda _event, n=name: self._copy_channel_name(n))
+
+    def _name_tooltip_motion(self, event):
+        box = self._name_tooltip_edit_box
+        if box is not None and box[0] <= event.x_root < box[2] and box[1] <= event.y_root < box[3]:
+            self._hide_name_tooltip()
+
+    def _on_app_focus_out(self, _event=None):
+        if self._name_tooltip is not None:
+            self.root.after_idle(self._hide_tooltip_if_inactive)
+
+    def _hide_tooltip_if_inactive(self):
+        if self._name_tooltip is None:
+            return
+        try:
+            focus = self.root.focus_get()
+        except (KeyError, tk.TclError):
+            focus = None
+        if focus is None:
+            self._hide_name_tooltip()
+
+    def _on_app_unmap(self, event):
+        if event.widget is self.root:
+            self._hide_name_tooltip()
 
     def _hide_name_tooltip(self):
         tooltip = self._name_tooltip
         self._name_tooltip = None
+        self._name_tooltip_edit_box = None
         if tooltip is not None:
             try:
                 tooltip.destroy()
@@ -1269,7 +1348,6 @@ class App:
                 pass
 
     def _copy_channel_name(self, name):
-        self._hide_name_tooltip()
         self.root.clipboard_clear()
         self.root.clipboard_append(name)
         self.detail.set(f"已复制通道名：{name}")
@@ -2304,6 +2382,8 @@ class App:
 
     def _apply_rtt_visibility(self):
         rtt_enabled = self._rtt_enabled()
+        if hasattr(self, "connection_title"):
+            self.connection_title.configure(text="RTT 设置" if rtt_enabled else "采样设置")
         if rtt_enabled:
             self.variable_fields.grid_remove()
             self.rtt_frame.grid()
@@ -2328,11 +2408,6 @@ class App:
     def _clear_combo_selection(event):
         # SelectEntry 会把下拉项整段设为选中，焦点还在控件上时显示为深色文本高亮。
         event.widget.selection_clear()
-
-    def _mode_selected(self, _event=None):
-        self._apply_rtt_visibility()
-        self._sync_controls()
-        self._persist_rtt_settings()
 
     def _current_rtt_settings(self) -> RTTSettings:
         address = None
